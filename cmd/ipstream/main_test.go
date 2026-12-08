@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func runCLI(t *testing.T, args []string, input string) (code int, stdout string, stderr string) {
+func runCLI(t *testing.T, args []string, input string) (code int, stdout, stderr string) {
 	t.Helper()
 	var out bytes.Buffer
 	var errOut bytes.Buffer

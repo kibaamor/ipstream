@@ -87,7 +87,7 @@ func assertTokenValid(t *testing.T, token string, wantValid bool) {
 	}
 }
 
-func assertTokenAddr(t *testing.T, token string, want string) {
+func assertTokenAddr(t *testing.T, token, want string) {
 	t.Helper()
 	for _, tt := range tokenBoundaryInputs(token) {
 		t.Run(tt.name, func(t *testing.T) {
@@ -100,7 +100,7 @@ func assertTokenAddr(t *testing.T, token string, want string) {
 	}
 }
 
-func assertInputAddr(t *testing.T, input string, want string) {
+func assertInputAddr(t *testing.T, input, want string) {
 	t.Helper()
 	s, calls := newStreamer()
 	writeAll(t, s, input)

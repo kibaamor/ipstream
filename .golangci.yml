@@ -4,6 +4,7 @@ linters:
   default: standard
   enable:
   - misspell # catch spelling mistakes in comments and strings
+  - nolintlint # require targeted, explained, non-stale //nolint directives
   - gocritic # miscellaneous code checks
   - revive # idiomatic Go checks (replaces golint)
   - prealloc # suggest slice pre-allocation
@@ -20,6 +21,14 @@ linters:
   - makezero # find slice declarations with non-zero initial length
   - exhaustive # check exhaustiveness of enum switch statements
   - modernize # suggest simplifications using modern Go language and library features
+  settings:
+    nolintlint:
+      # A suppression must say why it is needed.
+      require-explanation: true
+      # A suppression must name the linter or check it silences.
+      require-specific: true
+      # A suppression that no longer suppresses anything is stale; report it.
+      allow-unused: false
 
 formatters:
   enable:

@@ -53,7 +53,7 @@ build:
 	go build -ldflags "$(LDFLAGS)" -o $(IPSTREAM_BIN) ./cmd/ipstream
 
 test:
-	go test ./...
+	go test -count=1 ./...
 
 bench:
 	go test -run '^$$' -bench . -benchmem -benchtime=$(BENCH_TIME) ./...
@@ -70,7 +70,7 @@ bce:
 
 coverage:
 	mkdir -p $(COVERAGE_OUT_DIR)
-	go test $(STATS_BUILD_FLAGS) -covermode=atomic -coverprofile $(COVERAGE_PROFILE) ./...
+	go test $(STATS_BUILD_FLAGS) -count=1 -covermode=atomic -coverprofile $(COVERAGE_PROFILE) ./...
 	go tool cover -func $(COVERAGE_PROFILE) | tee $(COVERAGE_FUNC)
 	go tool cover -html $(COVERAGE_PROFILE) -o $(COVERAGE_HTML)
 	@echo "Generated:"

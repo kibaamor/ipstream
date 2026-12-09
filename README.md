@@ -72,7 +72,7 @@ go get github.com/kibaamor/ipstream
 
 ### Usage
 
-Use `NewStreamer` to scan arbitrary chunks. The handler receives every input segment; `addr.IsValid()` means `raw` parsed as `addr`.
+Use `NewStreamer` to scan arbitrary chunks. The handler receives every input segment; `addr.IsValid()` means `raw` parsed as `addr`, and `raw` is only valid during the call, so copy it if you keep it.
 Call `Flush` when the current input boundary should emit a pending token; the same streamer can continue accepting `Write` calls afterward.
 
 ```go

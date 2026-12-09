@@ -12,6 +12,9 @@ import (
 	"github.com/kibaamor/ipstream"
 )
 
+// Build metadata. goreleaser injects these through -X main.* ldflags at release
+// time (see .goreleaser.yaml), so the names here have to match the ldflags
+// there; otherwise a released binary silently reports the defaults.
 var (
 	version   = "dev"
 	gitCommit = "unknown"
@@ -28,6 +31,10 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
+// run executes the CLI over the given arguments and streams, and returns the
+// process exit code: 0 on success, 1 when reading the input or writing the
+// output fails, and 2 for a usage error such as an unknown flag or a stray
+// argument.
 func run(args []string, in io.Reader, out, errOut io.Writer) int {
 	fs := flag.NewFlagSet("ipstream", flag.ContinueOnError)
 	fs.SetOutput(errOut)
@@ -97,6 +104,13 @@ func filterIPs(in io.Reader, out io.Writer) error {
 	return emitter.Err()
 }
 
+// ipLineEmitter writes each valid address followed by a newline, and drops
+// everything else, so the CLI outputs one address per line.
+//
+// Handler has no error return, so a write failure cannot be reported where it
+// happens. The first error is latched here and later segments are dropped;
+// filterIPs checks Err after every Write, so a failed write stops the read loop
+// instead of consuming the rest of the input.
 type ipLineEmitter struct {
 	out     io.Writer
 	newline []byte

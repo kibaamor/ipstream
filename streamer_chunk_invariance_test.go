@@ -16,8 +16,8 @@ import (
 var oversizeRun = strings.Repeat("a", maxCandidateTokenLen+1)
 
 // chunkInvarianceCorpus covers the chunk-dependency classes this suite exists
-// to catch. Every input is a whole stream; the test compares it against every
-// 2-way split of itself.
+// to catch. Every input is a whole stream; the 2-way tests compare it against
+// every split of itself, and TestChunkInvarianceNWay enumerates up to 4 pieces.
 func chunkInvarianceCorpus() []struct {
 	name  string
 	input string
@@ -26,8 +26,9 @@ func chunkInvarianceCorpus() []struct {
 		name  string
 		input string
 	}{
-		// Oversized run followed by non-IP extension characters, which the
-		// main scan treats as delimiters but the overflow skip used to absorb.
+		// Oversized run followed by non-IP extension characters. The main scan
+		// treats these as delimiters, so the overflow skip must reject them too
+		// rather than absorbing them into the run.
 		{"oversize_then_g", oversizeRun + "g1.2.3.4"},
 		{"oversize_then_x", oversizeRun + "x1.2.3.4"},
 		{"oversize_then_z", oversizeRun + "z1.2.3.4"},
@@ -40,7 +41,7 @@ func chunkInvarianceCorpus() []struct {
 		{"oversize_then_equals", oversizeRun + "=1.2.3.4"},
 		{"oversize_then_space", oversizeRun + " 1.2.3.4"},
 		{"oversize_then_dot", oversizeRun + ".1.2.3.4"},
-		// A pending '%' must not narrow the delimiter class: the second chunk
+		// A pending '%' must not narrow the token class: the second chunk
 		// starts with ':'.
 		{"leading_pct_before_loopback", "%::1"},
 		{"pct_after_digits", "100%::1"},
@@ -104,8 +105,8 @@ func assertChunkInvariant(t *testing.T, name, input string) {
 }
 
 // assertChunkInvariantNWay compares the whole-input result against every way of
-// cutting input into at most maxPieces pieces. The spec promises independence for
-// "any number of Write calls", and a 2-way-only check cannot see a defect that
+// cutting input into at most maxPieces pieces. Results must not depend on how many
+// Write calls deliver the input, and a 2-way-only check cannot see a defect that
 // needs three boundaries to surface.
 func assertChunkInvariantNWay(t *testing.T, name, input string, maxPieces int) {
 	t.Helper()
@@ -142,6 +143,8 @@ func assertChunkInvariantNWay(t *testing.T, name, input string, maxPieces int) {
 	}
 	walk(0, nil, 1)
 }
+
+// --- Non-zone overflow at a non-IP byte ---
 
 // TestOversizeRunEndsAtNonIPChar asserts the non-zone overflow semantics: an
 // oversized run ends at the first byte outside the IP-character class, so the
@@ -227,6 +230,8 @@ func assertSegments(t *testing.T, label string, calls []call, want []string) {
 	}
 }
 
+// --- Overflow entered while a zone is pending ---
+
 // TestZoneContextOverflowRun asserts chunk independence for the class where a
 // run enters overflow while a zone is pending. These are the cases that the
 // non-zone skip class could not resolve: ':' is inside ctIPChar but the main
@@ -296,8 +301,10 @@ func TestZoneContextOverflowRun(t *testing.T) {
 	}
 }
 
+// --- Zone continuation and percent handling ---
+
 // TestZoneContinuationAcrossChunks pins zone continuation to exact addresses
-// for every split point, so widening the delimiter class cannot have silently
+// for every split point, so widening the token class cannot have silently
 // changed how a zone assembles.
 func TestZoneContinuationAcrossChunks(t *testing.T) {
 	tests := []struct {
@@ -356,6 +363,8 @@ func TestSecondPercentRejectedForEveryChunking(t *testing.T) {
 	}
 }
 
+// --- Exhaustive chunking enumeration ---
+
 func TestChunkInvariance(t *testing.T) {
 	for _, tc := range chunkInvarianceCorpus() {
 		t.Run(tc.name, func(t *testing.T) {
@@ -364,14 +373,15 @@ func TestChunkInvariance(t *testing.T) {
 	}
 }
 
-// TestChunkInvarianceNWay extends the property to more than two chunks. The spec
-// says "any number of Write calls", but every other test in this file and
-// FuzzChunkInvariantIPs compare only 2-way splits, so a defect needing three
-// boundaries would pass them all.
+// TestChunkInvarianceNWay extends the property to more than two chunks. Results
+// must not depend on how many Write calls deliver the input, but every other test
+// here that compares detected addresses splits only in two, as does
+// FuzzChunkInvariantIPs, so a defect needing three boundaries would pass them all.
 //
 // The corpus is enumerated exhaustively into 1..4 pieces. Cost is bounded by the
-// corpus entries being short: the worst entry is 62 bytes, and the 3-way
-// enumeration over it is ~70^2/2 chunkings of a single linear scan.
+// corpus entries being short: the worst entry is 70 bytes (oversizeRun plus an
+// eight-byte tail), and its 1- to 4-piece chunkings number 64,824 (empty chunks
+// included), each one a single pass over the input.
 func TestChunkInvarianceNWay(t *testing.T) {
 	for _, tc := range chunkInvarianceCorpus() {
 		t.Run(tc.name, func(t *testing.T) {
@@ -381,7 +391,7 @@ func TestChunkInvarianceNWay(t *testing.T) {
 }
 
 // TestChunkInvarianceExactExpectations pins the fixed corpus to the addresses
-// the spec requires, so a chunking-independent but wrong result cannot pass.
+// the scanner must report, so a chunking-independent but wrong result cannot pass.
 func TestChunkInvarianceExactExpectations(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -450,6 +460,8 @@ func TestChunkInvarianceExactExpectations(t *testing.T) {
 	}
 }
 
+// --- Long percent runs ---
+
 // TestLongPercentRuns covers oversized runs carrying far more '%' than the zone
 // state distinguishes. Both counters saturate, so no number of '%' characters can
 // wrap them back to a non-zone read: with an unsaturated uint8, 256 '%' would
@@ -469,10 +481,12 @@ func TestLongPercentRuns(t *testing.T) {
 	}
 }
 
+// --- Reconstruction invariant ---
+
 // TestReconstructInvariantRandomChunking asserts that emitted segments
-// concatenate back to the original bytes under random chunking. This holds
-// before the fix, so it guards against regressions in segment emission rather
-// than describing either defect.
+// concatenate back to the original bytes under random chunking. It guards
+// segment emission independently of address detection: it fails when a segment
+// is dropped, duplicated, or reordered, even if the addresses found are right.
 func TestReconstructInvariantRandomChunking(t *testing.T) {
 	// Alphabet mixes IP characters, zone characters, bytes outside every
 	// class, and NUL.
@@ -529,6 +543,8 @@ func fuzzChunkInvariant(t *testing.T, input []byte) {
 	}
 }
 
+// --- Fuzzing ---
+
 func FuzzChunkInvariantIPs(f *testing.F) {
 	for _, tc := range chunkInvarianceCorpus() {
 		f.Add([]byte(tc.input))
@@ -537,8 +553,10 @@ func FuzzChunkInvariantIPs(f *testing.F) {
 	f.Add([]byte(oversizeRun + "-::1"))
 	f.Add([]byte(oversizeRun + "eth0 ::1%eth0"))
 	// Runs that enter overflow while a zone is pending. Without these seeds the
-	// corpus is zone-blind and only mutation reaches the zone-context overflow
-	// class, which is how Defect C survived the first pass.
+	// corpus is zone-blind, and only mutation would reach the case where the
+	// overflow skip has to follow a live zone instead of the plain IP class:
+	// ':' sits inside ctIPChar but ends a pending zone, and non-hex letters sit
+	// outside ctIPChar but continue one.
 	f.Add([]byte("%" + strings.Repeat("e", 62) + "::"))
 	f.Add([]byte("::1%" + strings.Repeat("eth0", 15) + "::"))
 	f.Fuzz(func(t *testing.T, input []byte) {

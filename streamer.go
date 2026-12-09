@@ -21,8 +21,11 @@ const (
 	maxIPv6Len = 45 // ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255
 
 	// linux allows interface names up to 15 bytes (IFNAMSIZ=16 including NUL).
-	maxIPv6ZoneLen     = 15
-	minIPv6WithZoneLen = minIPv6Len + 1 + 1 // "::%1"
+	maxIPv6ZoneLen = 15
+
+	// An empty zone is rejected, so the shortest zoned form is "::%1": the
+	// address, the '%' separator, then at least one zone byte.
+	minIPv6WithZoneLen = minIPv6Len + 1 + 1
 	maxIPv6WithZoneLen = maxIPv6Len + 1 + maxIPv6ZoneLen
 
 	// maxTokenLen is the longest scanner-supported IP spelling.
@@ -44,6 +47,14 @@ const (
 // When addr.IsValid() is true, raw was successfully parsed as an IP address and
 // addr holds the result. When addr.IsValid() is false (zero netip.Addr), raw is
 // a non-IP segment (delimiters, malformed candidates, or oversized text).
+//
+// raw is valid only for the duration of the call. It may alias the slice passed
+// to Streamer.Write, or a buffer the Streamer reuses for a later token, so a
+// Handler that keeps raw past the call must copy it.
+//
+// Segments arrive in input order. Concatenating every raw value in the order it
+// was reported reproduces the input exactly, including the bytes that belong to
+// no address.
 type Handler interface {
 	Handle(raw []byte, addr netip.Addr)
 }
@@ -81,6 +92,10 @@ type Streamer struct {
 	overflowPct uint8
 }
 
+// resetTokenState clears every per-token field. A new per-token counter has to
+// be added to the Streamer struct, to this reset, and to both the local snapshot
+// and the write-back inside Write. The snapshot is the one that is easy to miss:
+// without it the counter stays stale for the next token.
 func (s *Streamer) resetTokenState() {
 	s.dotCount = 0
 	s.colonCount = 0
@@ -124,8 +139,9 @@ func (s *Streamer) Write(p []byte) {
 	for pl := len(p); pl > 0; pl = len(p) {
 
 		// --- Overflow path: the current run exceeded maxTokenLen. ---
-		// We skip over all IP-characters until we find a non-IP delimiter,
-		// then reset state and continue processing the rest of p normally.
+		// Skip the remainder of the run. If a delimiter ends it inside this
+		// chunk, reset state and continue normally; if the chunk ends first,
+		// stay in overflow mode so the next Write resumes the skip.
 		//
 		// The skip class is the class the main scan accepts for the zone state
 		// that was live when the run exceeded maxTokenLen (s.overflowPct):
@@ -183,33 +199,30 @@ func (s *Streamer) Write(p []byte) {
 		}
 
 		// --- Non-IP batching path: the first byte of p is a delimiter. ---
-		// The pctCount == 0 guard prevents zone chars (NonHexAlpha, OtherIPv6ZoneChar)
-		// from being treated as delimiters when inside a zone token.
-		// Those chars pass through to the main scanning loop instead.
 
-		// In non-zone context, delimiters are any chars that are not valid IP chars.
-		ctDelimiter := ctIPChar
+		// ctTokenChar holds the characters that keep the current token alive: a
+		// byte with no bit here is batched as non-IP text instead.
+		ctTokenChar := ctIPChar
 		if s.pctCount > 0 {
-			// In zone context, delimiters are any chars that are not valid IPv6
-			// zone chars — plus ':' and '%'.
-			//
-			// ':' and '%' must NOT be delimiters here. Both only *continue* the
-			// token, and the main scan resolves them: it ends the zone on ':' and
-			// increments pctCount on '%' so a second '%' is rejected in tryParse.
-			// Treating them as delimiters makes the token boundary depend on
-			// where the Write boundary fell: with pctCount carried across Write
-			// calls, a '%' at the end of one chunk would make the ':' starting
-			// the next chunk look like a delimiter, so "100%" + "::1" would lose
-			// the address that a single Write of "100%::1" finds.
-			ctDelimiter = ctIPv6ZoneChar | ctColon | ctPct
+			// Inside a zone the mask widens: non-hex letters and the other zone
+			// characters become token bytes, and ':' and '%' must reach the main
+			// scan instead of being batched as delimiters. The main scan resolves
+			// them, ending the zone on ':' and counting '%' so a second one is
+			// rejected in tryParse. Treating either as a delimiter would make the
+			// token boundary depend on where the Write boundary fell: with
+			// pctCount carried across Write calls, a '%' at the end of one chunk
+			// would make the ':' starting the next chunk look like a delimiter,
+			// so "100%" + "::1" would lose the address that a single Write of
+			// "100%::1" finds.
+			ctTokenChar = ctIPv6ZoneChar | ctColon | ctPct
 		}
 
-		if ct[p[0]]&ctDelimiter == 0 {
+		if ct[p[0]]&ctTokenChar == 0 {
 			if len(s.carrier) > 0 {
 				s.tryParse(s.carrier)
 				s.carrier = s.carrier[:0]
-				// tryParse ends with resetTokenState, so pctCount — and with it
-				// ctDelimiter — was stale when p[0] was classified above. Restart
+				// tryParse ends with resetTokenState, so pctCount - and with it
+				// ctTokenChar - was stale when p[0] was classified above. Restart
 				// the outer loop so p[0] is re-classified under the state the
 				// carrier's resolution left behind. The next iteration cannot
 				// take this branch again because the carrier is now empty.
@@ -218,7 +231,7 @@ func (s *Streamer) Write(p []byte) {
 
 			i := 1
 			_ = p[pl-1] // bounds check hint
-			for i < pl && ct[p[i]]&ctDelimiter == 0 {
+			for i < pl && ct[p[i]]&ctTokenChar == 0 {
 				i++
 			}
 
@@ -260,7 +273,7 @@ func (s *Streamer) Write(p []byte) {
 				// Only one % is valid; tokens with pctCount >= 2 will be rejected
 				// in tryParse. The count saturates at maxPctCount because nothing
 				// distinguishes higher values, and an unsaturated uint8 would wrap
-				// at 256 — reading 0 and making the scan treat a poisoned token as
+				// at 256 - reading 0 and making the scan treat a poisoned token as
 				// non-zone text again, which is exactly what the overflow skip
 				// relies on pctCount NOT doing.
 				if pctCount < maxPctCount {
@@ -311,7 +324,7 @@ func (s *Streamer) Write(p []byte) {
 			if i == pl {
 				// The entire p chunk was consumed. If no delimiter was found,
 				// subsequent bytes in the next Write belong to the same
-				// oversized run → enter overflow mode.
+				// oversized run -> enter overflow mode.
 				s.overflowing = true
 			}
 			// If i < pl, a delimiter was found at position i.
@@ -334,7 +347,7 @@ func (s *Streamer) Write(p []byte) {
 			// by the non-IP batching path.
 
 		// The entire p was consumed by the scan loop (i == pl).
-		// No delimiter was found → the token crosses a Write boundary.
+		// No delimiter was found -> the token crosses a Write boundary.
 		// Append scanned bytes to the carrier for the next Write call.
 		default:
 			s.carrier = append(s.carrier, p[:i]...)
@@ -344,8 +357,10 @@ func (s *Streamer) Write(p []byte) {
 	}
 }
 
-// Flush emits any pending partial token and leaves the Streamer ready for
-// more Write calls.
+// Flush emits any pending token and resets token state, leaving the Streamer
+// ready for more Write calls. A pending token that forms a complete address at
+// the end of the input is emitted with a valid Addr; anything else is emitted as
+// a non-IP segment.
 func (s *Streamer) Flush() {
 	if s.overflowing {
 		// In overflow mode, the oversized bytes were already emitted.
@@ -354,8 +369,12 @@ func (s *Streamer) Flush() {
 		return
 	}
 	if len(s.carrier) > 0 {
-		// The carrier holds an incomplete token from the last Write.
-		// Try to parse it (it will likely fail as incomplete) and emit.
+		// The carrier holds a token that had no delimiter after it, so Write
+		// held it back for the next call. Emit it now and let tryParse decide:
+		// a complete address is reported as valid (input ending in "1.2.3.4"),
+		// and anything else as a non-IP segment (input ending in "192.168").
+		// Either way the emitted bytes are exactly the buffered bytes, so the
+		// reconstruction invariant survives the flush.
 		s.tryParse(s.carrier)
 		s.carrier = s.carrier[:0]
 	}
@@ -376,6 +395,14 @@ func (w writer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// tryParse reports raw to the Handler together with the address it parsed, or
+// with a zero Addr when raw is not a valid IP.
+//
+// It expects the token counters on the Streamer (dotCount, colonCount, pctCount,
+// colonRun, maxColonRun) to already describe raw, so it is only called for a
+// token that Write or Flush has finished scanning. Each call emits exactly one
+// segment and ends by resetting token state, so the caller may treat raw as
+// consumed.
 func (s *Streamer) tryParse(raw []byte) {
 	var ok bool
 	var addr netip.Addr
@@ -423,7 +450,8 @@ func (s *Streamer) tryParse(raw []byte) {
 		//   - 2-7 colons, maxColonRun <= 2
 		//   - 0 or 3 dots
 		//   - first byte must be hex-digit or colon
-		//   - lastType must match ctIPv6ZoneChar (hex, non-hex-alpha, dot, or
+		//   - last byte must match ctIPv6ZoneChar, that is
+		//     ct[raw[rawLen-1]]&ctIPv6ZoneChar != 0 (hex, non-hex-alpha, dot, or
 		//     other zone char like _, -, ~)
 		//   - without dots, all-single-colon tokens (maxColonRun==1) with !=7 colons
 		//     are never valid IPv6 (e.g. time-format "00:00:00")
@@ -461,9 +489,9 @@ func (s *Streamer) tryParse(raw []byte) {
 	s.resetTokenState()
 }
 
-// parseIPv4Fast parses a dotted-decimal IPv4 address from a byte slice without
-// any heap allocations. It returns the parsed address and true on success,
-// or a zero address and false on failure.
+// parseIPv4Fast parses a dotted-decimal IPv4 address from a byte slice. It
+// returns the parsed address and true on success, or a zero address and false
+// on failure.
 //
 // Validation rules:
 //   - Exactly 4 dot-separated octets.

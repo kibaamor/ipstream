@@ -105,18 +105,18 @@ func benchmarkWriteSplitAfter(b *testing.B, data []byte, token string, prefixLen
 var (
 	// Most datasets end with a delimiter; *_NoTrailingDelimiter measures Flush.
 	//
-	// ~40 KB — dense IPv4 addresses separated by spaces.
+	// ~39 KiB - dense IPv4 addresses separated by spaces.
 	denseIPv4Input                    = []byte(strings.Repeat("192.168.1.1 10.0.0.2 172.16.0.3 8.8.8.8 ", 1000))
 	denseIPv4NoTrailingDelimiterInput = denseIPv4Input[:len(denseIPv4Input)-1]
 
-	// ~24 KB — dense IPv6 addresses.
+	// ~23 KiB - dense IPv6 addresses.
 	denseIPv6Input                    = []byte(strings.Repeat("::1 2001:db8::1 fe80::1 ", 1000))
 	denseIPv6NoTrailingDelimiterInput = denseIPv6Input[:len(denseIPv6Input)-1]
 
-	// ~40 KB — mixed IPv4, IPv6, and plain-text fields (structured log style).
+	// ~41 KiB - mixed IPv4, IPv6, and plain-text fields (structured log style).
 	mixedInput = []byte(strings.Repeat("src=192.168.0.1 dst=::1 status=200 msg=ok\n", 1000))
 
-	// ~67 KB — broad mix of valid IP spellings.
+	// ~45 KiB - broad mix of valid IP spellings.
 	allValidIPFormsInput = []byte(strings.Repeat(
 		"0.0.0.0 255.255.255.255 :: ::1 2001:db8:: 2001:DB8::ABCD "+
 			"::192.0.2.1 ::ffff:192.0.2.128 64:ff9b::192.0.2.33 "+
@@ -124,7 +124,7 @@ var (
 		300,
 	))
 
-	// ~61 KB — invalid scanner-contiguous IP-like tokens.
+	// ~45 KiB - invalid scanner-contiguous IP-like tokens.
 	allInvalidIPFormsInput = []byte(strings.Repeat(
 		"192.168.001.001 1.2.3.4. 1..2.3 2001:db8:::1 2001:db8::1:: "+
 			"12345:: 1:2:3:4:5:6:7 12:34:56 ::ffff:999.1.1.1 "+
@@ -132,61 +132,61 @@ var (
 		300,
 	))
 
-	// ~32 KB — realistic access-log lines; one IPv4 per line among other text.
+	// ~32 KiB - realistic access-log lines; one IPv4 per line among other text.
 	sparseInput = []byte(strings.Repeat(
 		"2024-01-01T00:00:00Z GET /path HTTP/1.1 200 1024 - 192.168.1.100\n",
 		500,
 	))
 
-	// ~48 KB — plain prose with no valid IP addresses.
+	// ~46 KiB - plain prose with no valid IP addresses.
 	noIPInput = []byte(strings.Repeat("nothing to see here, just logs flowing through\n", 1000))
 
-	// ~34 KB — hex-dotted tokens rejected by IPv4 digit checks.
+	// ~33 KiB - hex-dotted tokens rejected by IPv4 digit checks.
 	falseIPv4Input = []byte(strings.Repeat("dead.beef.cafe.1 dead.beef.cafe.2 ", 1000))
 
-	// ~37 KB — time-like tokens rejected before ParseAddr.
+	// ~35 KiB - time-like tokens rejected before ParseAddr.
 	timestampInput = []byte(strings.Repeat("00:00:00 01:23:45 12:59:59 23:00:01 ", 1000))
 
-	// ~40 KB — fully-expanded IPv6.
+	// ~39 KiB - fully-expanded IPv6.
 	fullIPv6Input = []byte(strings.Repeat("2001:0db8:85a3:0000:0000:8a2e:0370:7334 ", 1000))
 
-	// ~35 KB — IPv4-mapped IPv6.
+	// ~34 KiB - IPv4-mapped IPv6.
 	mappedIPv6Input = []byte(strings.Repeat("::ffff:192.168.1.1 ::ffff:10.0.0.2 ", 1000))
 
-	// ~30 KB — zone-scoped IPv6.
+	// ~29 KiB - zone-scoped IPv6.
 	zonedIPv6Input = []byte(strings.Repeat("fe80::1%1 fe80::2%2 fe80::3%3 ", 1000))
 
-	// ~25 KB — uppercase IPv6 spellings.
+	// ~22 KiB - uppercase IPv6 spellings.
 	uppercaseIPv6Input = []byte(strings.Repeat("2001:DB8::ABCD FE80::1 ", 1000))
 
-	// ~38 KB — compressed IPv6 addresses with embedded IPv4 dotted-quad tails.
+	// ~31 KiB - compressed IPv6 addresses with embedded IPv4 dotted-quad tails.
 	dottedTailIPv6Input = []byte(strings.Repeat("::192.0.2.1 64:ff9b::192.0.2.33 ", 1000))
 
-	// ~38 KB — colon-heavy tokens rejected before ParseAddr.
+	// ~31 KiB - colon-heavy tokens rejected before ParseAddr.
 	shortNoCompressionIPv6Input = []byte(strings.Repeat("1:2:3:4:5:6:7 00:00:00 12:34:56 ", 1000))
 
-	// ~38 KB — zone IDs containing dots and uppercase hex letters.
+	// ~34 KiB - zone IDs containing dots and uppercase hex letters.
 	dottedZoneIPv6Input = []byte(strings.Repeat("fe80::1%abc.def FE80::ABCD%ABC.DEF ", 1000))
 
-	// ~34 KB — pure hex tokens rejected immediately.
+	// ~34 KiB - pure hex tokens rejected immediately.
 	hexOnlyInput = []byte(strings.Repeat("deadbeefcafebabe cafebabe0deadc0de ", 1000))
 
-	// ~40 KB — 72-char hex tokens triggering overflow.
+	// ~39 KiB - 72-char hex tokens triggering overflow.
 	overflowTokenInput = []byte(strings.Repeat(strings.Repeat("aabbccddeeff", 6)+" ", 550))
 
-	// ~45 KB — overflow followed by valid IPv4.
+	// ~40 KiB - overflow followed by valid IPv4.
 	overflowThenValidInput = []byte(strings.Repeat(strings.Repeat("aabbccddeeff", 6)+" 1.2.3.4 ", 500))
 
-	// ~40 KB — densely packed "::1".
+	// ~39 KiB - densely packed "::1".
 	shortIPv6Input = []byte(strings.Repeat("::1 ", 10000))
 
-	// ~42 KB — leading-zero IPv4 tokens.
+	// ~42 KiB - leading-zero IPv4 tokens.
 	leadingZeroIPv4Input = []byte(strings.Repeat("192.168.01.1 010.020.030.040 ", 1500))
 
-	// ~43 KB — delimiter-only input.
+	// ~42 KiB - delimiter-only input.
 	allDelimitersInput = []byte(strings.Repeat("                \n", 2500))
 
-	// ~42 KB — one IPv4 per 512-byte block.
+	// ~41 KiB - one IPv4 per 512-byte block.
 	extremeSparseInput = []byte(strings.Repeat(strings.Repeat(" ", 511)+"192.168.1.1\n", 80))
 
 	// Length-boundary focused datasets.

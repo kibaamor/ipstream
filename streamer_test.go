@@ -184,7 +184,6 @@ func TestIPv4_Valid(t *testing.T) {
 }
 
 func TestIPv4_WrongDotCount_EmittedAsFalse(t *testing.T) {
-	// IPv4 candidates need exactly 3 dots.
 	tests := []struct {
 		name  string
 		token string
@@ -224,7 +223,7 @@ func TestIPv6_Valid(t *testing.T) {
 		"::1",
 		"fe80::1",
 		"2001:db8::1",
-		"2001:db8:0:0:0:0:0:1", // 7 colons — upper bound of heuristic
+		"2001:db8:0:0:0:0:0:1", // 7 colons - upper bound of heuristic
 		"::ffff:192.168.1.1",   // IPv4-mapped; dotCount=3 triggers heuristic
 	}
 	for _, addr := range tests {
@@ -362,7 +361,6 @@ func TestIPForms_ComprehensiveValidAndInvalid(t *testing.T) {
 }
 
 func TestIPv6_WrongColonCount_EmittedAsFalse(t *testing.T) {
-	// IPv6 candidates need 2-7 colons.
 	tests := []struct {
 		name  string
 		token string
@@ -405,7 +403,6 @@ func TestNonIPOnly_AllEmittedAsFalse(t *testing.T) {
 // --- Reconstruction invariant ---
 
 func TestReconstructInvariant(t *testing.T) {
-	// Raw segments reconstruct the input.
 	inputs := []string{
 		"",
 		"hello",
@@ -739,7 +736,7 @@ func TestMultipleIPsInOneWrite(t *testing.T) {
 // --- Token shape edge cases ---
 
 func TestMaxTokenLen_ExactBoundary(t *testing.T) {
-	tok := strings.Repeat("a", maxCandidateTokenLen) // 'a' is a hex IP char; no dots/colons → valid=false
+	tok := strings.Repeat("a", maxCandidateTokenLen) // 'a' is a hex IP char; no dots/colons -> valid=false
 	s, calls := newStreamer()
 	writeAll(t, s, " "+tok+" ")
 	found := false
@@ -804,7 +801,6 @@ func TestIPv6_FullyExpanded_SevenColons(t *testing.T) {
 // --- Streaming edge cases ---
 
 func TestStreaming_EmptyWriteMidToken(t *testing.T) {
-	// An empty Write in the middle of a token must not break streaming.
 	s, calls := newStreamer()
 	writeChunks(t, s, "192.168", "", ".1.1 ")
 	if !findAddr(calls(), mustAddr("192.168.1.1")) {
@@ -829,7 +825,6 @@ func TestStreaming_IPv6DoubleColonAcrossWriteBoundary(t *testing.T) {
 }
 
 func TestFlush_IncompleteTokenEmittedAsFalse(t *testing.T) {
-	// Flush emits the partial token and resets state.
 	s, calls := newStreamer()
 	s.Write([]byte("192.168")) // 2 dots, incomplete
 	s.Flush()                  // forces "192.168" out as valid=false; resets counters
@@ -896,7 +891,6 @@ func TestIPv6_AtStartOfInput(t *testing.T) {
 // --- Property-based split tests ---
 
 func TestIPDetection_ConsistentAcrossSplitPoints(t *testing.T) {
-	// Split position must not affect detected IPs.
 	input := " 1.2.3.4 ::1 "
 	wantAddrs := []netip.Addr{mustAddr("1.2.3.4"), mustAddr("::1")}
 
@@ -919,10 +913,9 @@ func TestIPDetection_ConsistentAcrossSplitPoints(t *testing.T) {
 	}
 }
 
-// --- Overflow counter reset (regression for the stale-counter bug) ---
+// --- Overflow counter reset (state must not leak into the next token) ---
 
 func TestOversizedToken_CountersResetAfterOverflow(t *testing.T) {
-	// Overflow resets counters for the next token.
 	oversize := strings.Repeat("1", maxCandidateTokenLen/2) + "." + strings.Repeat("1", maxCandidateTokenLen/2+1)
 	s, calls := newStreamer()
 	writeChunks(t, s, oversize, " 1.2.3.4 ")
@@ -995,7 +988,6 @@ func TestOversizedToken_ResumesParsingAfterDelimiterInSameWrite(t *testing.T) {
 // --- valid=false always carries zero netip.Addr ---
 
 func TestInvalid_AlwaysZeroAddr(t *testing.T) {
-	// valid=false always carries a zero Addr.
 	inputs := []string{
 		" , ; \t\n ",        // pure non-IP bytes
 		" 999.999.999.999 ", // octet overflow
@@ -1020,7 +1012,6 @@ func TestInvalid_AlwaysZeroAddr(t *testing.T) {
 // --- Non-IP character batching ---
 
 func TestNonIPChars_BatchedIntoSingleCall(t *testing.T) {
-	// Consecutive delimiters are batched.
 	s, calls := newStreamer()
 	writeAll(t, s, " , \t; ")
 	var nonIPCalls []call
@@ -1154,7 +1145,6 @@ func TestFlush_AllowsMoreWrites(t *testing.T) {
 // --- Reconstruction with streaming splits ---
 
 func TestStreaming_SplitReconstructionAlwaysValid(t *testing.T) {
-	// Every two-chunk split must preserve reconstruction.
 	input := "host=10.0.0.1, addr=fe80::1%1, bad=999.999.999.999 end"
 	for split := 1; split < len(input); split++ {
 		s, calls := newStreamer()

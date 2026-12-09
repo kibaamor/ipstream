@@ -51,6 +51,7 @@ cmd/ipstream/main.go     # CLI: reads stdin in 32KB chunks, emits one IP per lin
 ## Test conventions
 
 - Tests live in `streamer_test.go` (external `ipstream_test` package) and `streamer_internal_test.go` (internal `ipstream` package).
+- `streamer_chunk_invariance_test.go` (also external `ipstream_test`) holds the chunk-boundary-independence property tests and the `FuzzChunkInvariantIPs` target. It shares the helpers defined in `streamer_test.go`, so the two files must stay in the same package.
 - CLI tests in `cmd/ipstream/main_test.go` (internal `package main`).
 - Parse-stat bench files use conditional compilation: `ipstreamstats` tag selects `streamer_bench_parse_stats_enabled_internal_test.go` vs disabled.
 - Benchmarks reset parse stats per bench, report as custom metrics.

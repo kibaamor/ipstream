@@ -28,6 +28,15 @@ const (
 	// maxTokenLen is the longest scanner-supported IP spelling.
 	// Any candidate token longer than this is immediately rejected as overflow.
 	maxTokenLen = maxIPv6WithZoneLen
+
+	// maxPctCount is the largest '%' count the scanner distinguishes, because the
+	// zone state is only ever "no '%'", "one '%'" or "two or more". Both the main
+	// scan's pctCount and the overflow skip's overflowPct saturate here so that
+	// neither can wrap: an unsaturated uint8 counter reaching 256 would read 0
+	// again, and the scan would treat a poisoned token as non-zone text. The two
+	// counters must saturate at the same value, otherwise the overflow skip stops
+	// agreeing with the main scan about where a run ends.
+	maxPctCount = 2
 )
 
 // Handler receives each emitted segment from the Streamer.
@@ -63,6 +72,13 @@ type Streamer struct {
 	colonRun    uint8
 	maxColonRun uint8
 	overflowing bool
+	// overflowPct records the pctCount that was live when the current run
+	// exceeded maxTokenLen. It selects the skip class on the overflow path
+	// (see the overflow branch in Write) and is kept separate from pctCount,
+	// which must be 0 there so following bytes scan as non-zone. Like pctCount
+	// it saturates at maxPctCount, so the two stay in lockstep for any number of
+	// '%' characters.
+	overflowPct uint8
 }
 
 func (s *Streamer) resetTokenState() {
@@ -72,6 +88,7 @@ func (s *Streamer) resetTokenState() {
 	s.colonRun = 0
 	s.maxColonRun = 0
 	s.overflowing = false
+	s.overflowPct = 0
 }
 
 // NewStreamer creates a new Streamer with the provided segment handler.
@@ -79,6 +96,23 @@ func NewStreamer(h Handler) *Streamer {
 	return &Streamer{
 		h:       h,
 		carrier: make([]byte, 0, maxTokenLen),
+	}
+}
+
+// overflowMask returns the character class the overflow skip must accept for the
+// zone state recorded in overflowPct. It mirrors the main scan's switch: with no
+// '%' seen the plain IP class applies, one '%' opens zone text, and two or more
+// revert to the non-zone hex/dot/percent class because a second '%' poisons the
+// token. ':' is absent from both zone states because the main scan ends a pending
+// zone on it.
+func overflowMask(pct uint8) byte {
+	switch pct {
+	case 0:
+		return ctIPChar
+	case 1:
+		return ctIPv6ZoneChar | ctPct
+	default:
+		return ctHex | ctDot | ctPct
 	}
 }
 
@@ -92,10 +126,45 @@ func (s *Streamer) Write(p []byte) {
 		// --- Overflow path: the current run exceeded maxTokenLen. ---
 		// We skip over all IP-characters until we find a non-IP delimiter,
 		// then reset state and continue processing the rest of p normally.
+		//
+		// The skip class is the class the main scan accepts for the zone state
+		// that was live when the run exceeded maxTokenLen (s.overflowPct):
+		//
+		//   overflowPct == 0 -> ctIPChar
+		//   overflowPct == 1 -> ctIPv6ZoneChar | ctPct
+		//   overflowPct >= 2 -> ctHex | ctDot | ctPct
+		//
+		// ':' is excluded from both zone states: the main scan ends a pending
+		// zone on it (its colon case requires pctCount == 0), so absorbing ':'
+		// would end the run later than the main scan would. Non-hex letters are
+		// excluded once pctCount >= 2, because their main-scan branch requires
+		// pctCount == 1. Dot stays accepted at >= 2 because the main scan's dot
+		// case is not guarded by pctCount.
+		//
+		// This state is recorded in overflowPct rather than reusing pctCount:
+		// pctCount must read 0 here so the bytes following the run are scanned
+		// as non-zone text (otherwise "g1.2.3.4" after an oversized run would
+		// lose "1.2.3.4", which is the behaviour this path exists to preserve).
+		// Both counters saturate at maxPctCount, so no number of '%' characters
+		// can wrap the skip back to a class the main scan would not have used.
 		if s.overflowing {
 			i := 0
 			_ = p[pl-1] // bounds check hint
-			for i < pl && ct[p[i]] != 0 {
+			// The class is hoisted out of the loop: it changes only when a '%'
+			// advances the zone state (at most twice per run), so the per-byte
+			// cost stays a load and a test instead of a switch on a field.
+			mask := overflowMask(s.overflowPct)
+			for i < pl {
+				c := ct[p[i]]
+				if c&mask == 0 {
+					break
+				}
+				if c == ctPct && s.overflowPct < maxPctCount {
+					// A second '%' moves the run out of zone context exactly
+					// where the main scan would stop treating it as a zone.
+					s.overflowPct++
+					mask = overflowMask(s.overflowPct)
+				}
 				i++
 			}
 
@@ -121,14 +190,30 @@ func (s *Streamer) Write(p []byte) {
 		// In non-zone context, delimiters are any chars that are not valid IP chars.
 		ctDelimiter := ctIPChar
 		if s.pctCount > 0 {
-			// In zone context, delimiters are any chars that are not valid IPv6 zone chars.
-			ctDelimiter = ctIPv6ZoneChar
+			// In zone context, delimiters are any chars that are not valid IPv6
+			// zone chars — plus ':' and '%'.
+			//
+			// ':' and '%' must NOT be delimiters here. Both only *continue* the
+			// token, and the main scan resolves them: it ends the zone on ':' and
+			// increments pctCount on '%' so a second '%' is rejected in tryParse.
+			// Treating them as delimiters makes the token boundary depend on
+			// where the Write boundary fell: with pctCount carried across Write
+			// calls, a '%' at the end of one chunk would make the ':' starting
+			// the next chunk look like a delimiter, so "100%" + "::1" would lose
+			// the address that a single Write of "100%::1" finds.
+			ctDelimiter = ctIPv6ZoneChar | ctColon | ctPct
 		}
 
 		if ct[p[0]]&ctDelimiter == 0 {
 			if len(s.carrier) > 0 {
 				s.tryParse(s.carrier)
 				s.carrier = s.carrier[:0]
+				// tryParse ends with resetTokenState, so pctCount — and with it
+				// ctDelimiter — was stale when p[0] was classified above. Restart
+				// the outer loop so p[0] is re-classified under the state the
+				// carrier's resolution left behind. The next iteration cannot
+				// take this branch again because the carrier is now empty.
+				continue
 			}
 
 			i := 1
@@ -173,8 +258,14 @@ func (s *Streamer) Write(p []byte) {
 			case cType == ctPct:
 				// Percent character: the IPv6 zone delimiter.
 				// Only one % is valid; tokens with pctCount >= 2 will be rejected
-				// in tryParse.
-				pctCount++
+				// in tryParse. The count saturates at maxPctCount because nothing
+				// distinguishes higher values, and an unsaturated uint8 would wrap
+				// at 256 — reading 0 and making the scan treat a poisoned token as
+				// non-zone text again, which is exactly what the overflow skip
+				// relies on pctCount NOT doing.
+				if pctCount < maxPctCount {
+					pctCount++
+				}
 				colonRun = 0
 			case pctCount == 0 && cType == ctColon:
 				// Colon character: only counted when outside a zone (pctCount == 0).
@@ -203,6 +294,11 @@ func (s *Streamer) Write(p []byte) {
 
 		// Total candidate bytes (carrier + new) exceed maxTokenLen.
 		case len(s.carrier)+i > maxTokenLen:
+			// Zone state live at the moment the run exceeded maxTokenLen.
+			// Captured before resetTokenState clears pctCount, because the
+			// overflow skip needs it to end the run where the main scan would.
+			pctAtOverflow := pctCount
+
 			// Emit carrier bytes first to preserve handler order.
 			if len(s.carrier) > 0 {
 				s.h.Handle(s.carrier, netip.Addr{})
@@ -211,6 +307,7 @@ func (s *Streamer) Write(p []byte) {
 			// Emit the oversized scanned bytes as non-IP.
 			s.h.Handle(p[:i], netip.Addr{})
 			s.resetTokenState()
+			s.overflowPct = pctAtOverflow
 			if i == pl {
 				// The entire p chunk was consumed. If no delimiter was found,
 				// subsequent bytes in the next Write belong to the same

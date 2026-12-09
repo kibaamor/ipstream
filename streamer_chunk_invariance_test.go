@@ -1,0 +1,547 @@
+package ipstream_test
+
+import (
+	"math/rand"
+	"net/netip"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/kibaamor/ipstream"
+)
+
+// oversizeRun is a run of IP characters longer than the maximum supported
+// token length. 'a' is a hex character, so it is part of the IP-character
+// class and starts an oversized candidate token.
+var oversizeRun = strings.Repeat("a", maxCandidateTokenLen+1)
+
+// chunkInvarianceCorpus covers the chunk-dependency classes this suite exists
+// to catch. Every input is a whole stream; the test compares it against every
+// 2-way split of itself.
+func chunkInvarianceCorpus() []struct {
+	name  string
+	input string
+} {
+	return []struct {
+		name  string
+		input string
+	}{
+		// Oversized run followed by non-IP extension characters, which the
+		// main scan treats as delimiters but the overflow skip used to absorb.
+		{"oversize_then_g", oversizeRun + "g1.2.3.4"},
+		{"oversize_then_x", oversizeRun + "x1.2.3.4"},
+		{"oversize_then_z", oversizeRun + "z1.2.3.4"},
+		{"oversize_then_G", oversizeRun + "G1.2.3.4"},
+		{"oversize_then_hyphen", oversizeRun + "-1.2.3.4"},
+		{"oversize_then_underscore", oversizeRun + "_1.2.3.4"},
+		{"oversize_then_tilde", oversizeRun + "~1.2.3.4"},
+		// Characters outside the IP class entirely: they delimit even under
+		// the old predicate, and must keep doing so.
+		{"oversize_then_equals", oversizeRun + "=1.2.3.4"},
+		{"oversize_then_space", oversizeRun + " 1.2.3.4"},
+		{"oversize_then_dot", oversizeRun + ".1.2.3.4"},
+		// A pending '%' must not narrow the delimiter class: the second chunk
+		// starts with ':'.
+		{"leading_pct_before_loopback", "%::1"},
+		{"pct_after_digits", "100%::1"},
+		{"pct_after_hex_alpha", "x%::1"},
+		{"pct_then_non_address", "%abc"},
+		{"pct_then_digits", "%123"},
+		// Zone continuation across a Write boundary.
+		{"zone_split_eth0", "fe80::1%eth0 "},
+		{"zone_split_dot", "fe80::1%abc.def "},
+		{"zone_split_hyphen", "fe80::1%a-b "},
+		{"zone_split_underscore", "fe80::1%a_b "},
+		{"zone_then_colon", "fe80::1%eth0:1 "},
+		// Time-like tokens: single-colon runs must stay non-IP in any chunking.
+		{"time_like", "00:00:00"},
+		{"time_like_spaced", " at 12:34:56 end"},
+		// Tokens with more than one '%'.
+		{"multi_pct", "fe80::1%a%b "},
+		{"multi_pct_ipv4", "1.2.3.4%5%6"},
+		{"multi_pct_trailing", "fe80::1%a%"},
+	}
+}
+
+// validAddrSeq returns the sequence of valid addresses reported for input when
+// it is delivered as the given chunks.
+func validAddrSeq(chunks ...string) []netip.Addr {
+	var addrs []netip.Addr
+	s := ipstream.NewStreamer(ipstream.HandleFunc(func(_ []byte, addr netip.Addr) {
+		if addr.IsValid() {
+			addrs = append(addrs, addr)
+		}
+	}))
+	for _, c := range chunks {
+		s.Write([]byte(c))
+	}
+	s.Flush()
+	return addrs
+}
+
+func formatAddrSeq(addrs []netip.Addr) string {
+	parts := make([]string, len(addrs))
+	for i, a := range addrs {
+		parts[i] = a.String()
+	}
+	return "[" + strings.Join(parts, " ") + "]"
+}
+
+// assertChunkInvariant compares the whole-input result against every 2-way
+// split of the same bytes.
+func assertChunkInvariant(t *testing.T, name, input string) {
+	t.Helper()
+	want := validAddrSeq(input)
+
+	for split := 1; split < len(input); split++ {
+		got := validAddrSeq(input[:split], input[split:])
+		if formatAddrSeq(got) != formatAddrSeq(want) {
+			t.Errorf("%s: split at %d (%q | %q): addresses %s, want %s (whole input)",
+				name, split, input[:split], input[split:], formatAddrSeq(got), formatAddrSeq(want))
+			return
+		}
+	}
+}
+
+// assertChunkInvariantNWay compares the whole-input result against every way of
+// cutting input into at most maxPieces pieces. The spec promises independence for
+// "any number of Write calls", and a 2-way-only check cannot see a defect that
+// needs three boundaries to surface.
+func assertChunkInvariantNWay(t *testing.T, name, input string, maxPieces int) {
+	t.Helper()
+	want := validAddrSeq(input)
+	pl := len(input)
+
+	// pieces counts the chunks already formed; cuts holds the cut offsets chosen
+	// so far. Recursion enumerates every cut subset of size 0..maxPieces-1, which
+	// is exactly every chunking into at most maxPieces pieces.
+	var walk func(from int, cuts []int, pieces int) bool
+	walk = func(from int, cuts []int, pieces int) bool {
+		chunks := make([]string, 0, len(cuts)+1)
+		prev := 0
+		for _, c := range cuts {
+			chunks = append(chunks, input[prev:c])
+			prev = c
+		}
+		chunks = append(chunks, input[prev:])
+
+		if got := validAddrSeq(chunks...); formatAddrSeq(got) != formatAddrSeq(want) {
+			t.Errorf("%s: %d-way split at %v (%q): addresses %s, want %s (whole input)",
+				name, len(chunks), cuts, chunks, formatAddrSeq(got), formatAddrSeq(want))
+			return false
+		}
+		if pieces >= maxPieces {
+			return true
+		}
+		for c := from; c <= pl; c++ {
+			if !walk(c, append(cuts, c), pieces+1) {
+				return false
+			}
+		}
+		return true
+	}
+	walk(0, nil, 1)
+}
+
+// TestOversizeRunEndsAtNonIPChar asserts the non-zone overflow semantics: an
+// oversized run ends at the first byte outside the IP-character class, so the
+// delimiter is reported separately and the following address is still found,
+// regardless of where the chunk boundary falls.
+func TestOversizeRunEndsAtNonIPChar(t *testing.T) {
+	runs := []struct {
+		input string
+		segs  []string // expected non-IP segmentation before the address
+	}{
+		{oversizeRun + "g1.2.3.4", []string{oversizeRun, "g"}},
+		{oversizeRun + "-1.2.3.4", []string{oversizeRun, "-"}},
+		{oversizeRun + "~1.2.3.4", []string{oversizeRun, "~"}},
+		{oversizeRun + "=1.2.3.4", []string{oversizeRun, "="}},
+	}
+
+	for _, tc := range runs {
+		t.Run(tc.input[len(oversizeRun):], func(t *testing.T) {
+			whole := run(tc.input)
+			if got := formatAddrSeq(validAddrs(whole)); got != "[1.2.3.4]" {
+				t.Fatalf("single Write: addresses %s, want [1.2.3.4] (calls %+v)", got, whole)
+			}
+			assertSegments(t, "single Write", whole, tc.segs)
+
+			// Split exactly at the end of the oversized run.
+			split := run(oversizeRun, tc.input[len(oversizeRun):])
+			if got, want := formatAddrSeq(validAddrs(split)), formatAddrSeq(validAddrs(whole)); got != want {
+				t.Fatalf("split at run boundary: addresses %s, want %s (single Write)", got, want)
+			}
+
+			// Also split inside the following address, which must join chunks.
+			inner := oversizeRun + tc.input[len(oversizeRun):len(oversizeRun)+1]
+			rest := tc.input[len(oversizeRun)+1:]
+			splitInner := run(inner, rest)
+			if got, want := formatAddrSeq(validAddrs(splitInner)), formatAddrSeq(validAddrs(whole)); got != want {
+				t.Fatalf("split inside following token: addresses %s, want %s (single Write)", got, want)
+			}
+		})
+	}
+}
+
+// run delivers chunks (or the whole input when given one chunk) and returns
+// the recorded handler calls.
+func run(chunks ...string) []call {
+	s, calls := newStreamer()
+	for _, c := range chunks {
+		s.Write([]byte(c))
+	}
+	s.Flush()
+	return calls()
+}
+
+// equalSegs reports whether two segment slices are identical. It is used instead
+// of joining with a sentinel byte: a join cannot distinguish one segment
+// containing that byte from several segments around it, and the Streamer does
+// emit NUL-bearing segments when the input contains NUL. Written out rather than
+// using slices.Equal because go.mod declares Go 1.20, and "slices" is Go 1.21.
+func equalSegs(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// assertSegments checks that the non-IP segments emitted before the first
+// valid address match want, in order.
+func assertSegments(t *testing.T, label string, calls []call, want []string) {
+	t.Helper()
+	var got []string
+	for _, c := range calls {
+		if c.addr.IsValid() {
+			break
+		}
+		got = append(got, c.raw)
+	}
+	if !equalSegs(got, want) {
+		t.Errorf("%s: non-IP segmentation before the address = %q, want %q", label, got, want)
+	}
+}
+
+// TestZoneContextOverflowRun asserts chunk independence for the class where a
+// run enters overflow while a zone is pending. These are the cases that the
+// non-zone skip class could not resolve: ':' is inside ctIPChar but the main
+// scan ends a pending zone on it, and non-hex letters are outside ctIPChar but
+// the main scan accepts them in a zone.
+func TestZoneContextOverflowRun(t *testing.T) {
+	eth0Run := "::1%" + strings.Repeat("eth0", 15) + "e" // > maxTokenLen, zone live
+	tests := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{
+			// Zone context, hex tail: a second '%' after the run flips the
+			// remainder out of zone context, leaving "::" to be re-scanned.
+			name:  "zone_hex_then_percent_loopback",
+			input: "%" + strings.Repeat("e", 62) + "::",
+			want:  []string{"::"},
+		},
+		{
+			// Non-zone overflow, then '%' and a compressed address.
+			name:  "plain_overflow_then_percent_loopback",
+			input: strings.Repeat("a", 62) + "%::",
+			want:  []string{"::"},
+		},
+		{
+			// Two '%' in the tail: the token carries two percent signs and
+			// must not report an address, for any chunking.
+			name:  "plain_overflow_then_two_percents",
+			input: strings.Repeat("a", 62) + "%::%__",
+			want:  []string{"::%__"},
+		},
+		{
+			// Zone-context run ending in a '%' immediately before the split.
+			name:  "zone_run_percent_before_address",
+			input: "1%" + strings.Repeat("eth0", 15) + "_0f%.::",
+			want:  []string{"::"},
+		},
+		{
+			// Long zone run followed by a plain tail: no address at all.
+			name:  "zone_run_without_address",
+			input: eth0Run + "eth0 ",
+			want:  nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			want := make([]netip.Addr, len(tt.want))
+			for i, s := range tt.want {
+				want[i] = mustAddr(s)
+			}
+			gotWhole := validAddrSeq(tt.input)
+			if formatAddrSeq(gotWhole) != formatAddrSeq(want) {
+				t.Fatalf("whole input: addresses %s, want %s (input %q)",
+					formatAddrSeq(gotWhole), formatAddrSeq(want), tt.input)
+			}
+			for split := 1; split < len(tt.input); split++ {
+				got := validAddrSeq(tt.input[:split], tt.input[split:])
+				if formatAddrSeq(got) != formatAddrSeq(gotWhole) {
+					t.Fatalf("split at %d (%q | %q): addresses %s, want %s",
+						split, tt.input[:split], tt.input[split:],
+						formatAddrSeq(got), formatAddrSeq(gotWhole))
+				}
+			}
+		})
+	}
+}
+
+// TestZoneContinuationAcrossChunks pins zone continuation to exact addresses
+// for every split point, so widening the delimiter class cannot have silently
+// changed how a zone assembles.
+func TestZoneContinuationAcrossChunks(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"zone_split_eth0", "fe80::1%eth0 ", "fe80::1%eth0"},
+		{"zone_split_dot", "fe80::1%abc.def ", "fe80::1%abc.def"},
+		{"zone_split_hyphen", "fe80::1%a-b ", "fe80::1%a-b"},
+		{"zone_split_underscore", "fe80::1%a_b ", "fe80::1%a_b"},
+		{"zone_digit", "fe80::1%1 ", "fe80::1%1"},
+		{"zone_tilde", "fe80::1%a~b ", "fe80::1%a~b"},
+		{"zone_then_colon", "fe80::1%eth0:1 ", "fe80::1%eth0"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			want := mustAddr(tt.want)
+			for split := 1; split < len(tt.input); split++ {
+				got := validAddrSeq(tt.input[:split], tt.input[split:])
+				if formatAddrSeq(got) != formatAddrSeq([]netip.Addr{want}) {
+					t.Errorf("split at %d (%q | %q): addresses %s, want [%s]",
+						split, tt.input[:split], tt.input[split:], formatAddrSeq(got), want)
+					return
+				}
+			}
+		})
+	}
+}
+
+// TestSecondPercentRejectedForEveryChunking pins that a token carrying two '%'
+// characters reports no address, no matter where the chunk boundary falls.
+func TestSecondPercentRejectedForEveryChunking(t *testing.T) {
+	inputs := []string{
+		"fe80::1%a%b ",
+		"fe80::1%a%",
+		"1.2.3.4%5%6",
+		"::1%% ",
+	}
+
+	for _, input := range inputs {
+		t.Run(input, func(t *testing.T) {
+			if got := validAddrSeq(input); len(got) != 0 {
+				t.Fatalf("single Write: addresses %s, want none", formatAddrSeq(got))
+			}
+			for split := 1; split < len(input); split++ {
+				got := validAddrSeq(input[:split], input[split:])
+				if len(got) != 0 {
+					t.Errorf("split at %d (%q | %q): addresses %s, want none",
+						split, input[:split], input[split:], formatAddrSeq(got))
+					return
+				}
+			}
+		})
+	}
+}
+
+func TestChunkInvariance(t *testing.T) {
+	for _, tc := range chunkInvarianceCorpus() {
+		t.Run(tc.name, func(t *testing.T) {
+			assertChunkInvariant(t, tc.name, tc.input)
+		})
+	}
+}
+
+// TestChunkInvarianceNWay extends the property to more than two chunks. The spec
+// says "any number of Write calls", but every other test in this file and
+// FuzzChunkInvariantIPs compare only 2-way splits, so a defect needing three
+// boundaries would pass them all.
+//
+// The corpus is enumerated exhaustively into 1..4 pieces. Cost is bounded by the
+// corpus entries being short: the worst entry is 62 bytes, and the 3-way
+// enumeration over it is ~70^2/2 chunkings of a single linear scan.
+func TestChunkInvarianceNWay(t *testing.T) {
+	for _, tc := range chunkInvarianceCorpus() {
+		t.Run(tc.name, func(t *testing.T) {
+			assertChunkInvariantNWay(t, tc.name, tc.input, 4)
+		})
+	}
+}
+
+// TestChunkInvarianceExactExpectations pins the fixed corpus to the addresses
+// the spec requires, so a chunking-independent but wrong result cannot pass.
+func TestChunkInvarianceExactExpectations(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{
+			name:  "oversize_then_g",
+			input: oversizeRun + "g1.2.3.4",
+			want:  []string{"1.2.3.4"},
+		},
+		{
+			name:  "oversize_then_hyphen",
+			input: oversizeRun + "-1.2.3.4",
+			want:  []string{"1.2.3.4"},
+		},
+		{
+			name:  "leading_pct_before_loopback",
+			input: "%::1",
+			want:  []string{"::1"},
+		},
+		{
+			name:  "pct_after_digits",
+			input: "100%::1",
+			want:  []string{"::1"},
+		},
+		{
+			name:  "pct_then_non_address",
+			input: "%abc",
+			want:  nil,
+		},
+		{
+			name:  "zone_split_eth0",
+			input: "fe80::1%eth0 ",
+			want:  []string{"fe80::1%eth0"},
+		},
+		{
+			name:  "zone_then_colon",
+			input: "fe80::1%eth0:1 ",
+			want:  []string{"fe80::1%eth0"},
+		},
+		{
+			name:  "multi_pct",
+			input: "fe80::1%a%b ",
+			want:  nil,
+		},
+		{
+			name:  "time_like",
+			input: "00:00:00",
+			want:  nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			want := make([]netip.Addr, len(tt.want))
+			for i, s := range tt.want {
+				want[i] = mustAddr(s)
+			}
+			got := validAddrSeq(tt.input)
+			if formatAddrSeq(got) != formatAddrSeq(want) {
+				t.Fatalf("addresses %s, want %s", formatAddrSeq(got), formatAddrSeq(want))
+			}
+			assertChunkInvariant(t, tt.name, tt.input)
+		})
+	}
+}
+
+// TestLongPercentRuns covers oversized runs carrying far more '%' than the zone
+// state distinguishes. Both counters saturate, so no number of '%' characters can
+// wrap them back to a non-zone read: with an unsaturated uint8, 256 '%' would
+// wrap to 0 and the address following the run would be swallowed. Every one of
+// these runs is longer than maxTokenLen, so the run itself is always non-IP and
+// the address after it must be found for every chunking.
+func TestLongPercentRuns(t *testing.T) {
+	for _, n := range []int{1, 2, 3, 255, 256, 257, 511, 512, 768} {
+		input := oversizeRun + strings.Repeat("%", n) + "::1.2.3.4"
+		name := "pct_" + strconv.Itoa(n)
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			if got := formatAddrSeq(validAddrSeq(input)); got != "[::102:304]" {
+				t.Fatalf("whole input: addresses %s, want [::102:304]", got)
+			}
+			assertChunkInvariant(t, name, input)
+		})
+	}
+}
+
+// TestReconstructInvariantRandomChunking asserts that emitted segments
+// concatenate back to the original bytes under random chunking. This holds
+// before the fix, so it guards against regressions in segment emission rather
+// than describing either defect.
+func TestReconstructInvariantRandomChunking(t *testing.T) {
+	// Alphabet mixes IP characters, zone characters, bytes outside every
+	// class, and NUL.
+	alphabet := []byte{
+		'0', '1', '9', 'a', 'f', 'g', 'z', 'G', 'Z',
+		'.', ':', '%', '-', '_', '~', ' ', '\t', '\n', '=', 0x00, '/', ',',
+	}
+	rnd := rand.New(rand.NewSource(0x5eed)) //nolint:gosec // deterministic test seed
+
+	for iter := 0; iter < 500; iter++ {
+		n := rnd.Intn(120)
+		buf := make([]byte, n)
+		for i := range buf {
+			buf[i] = alphabet[rnd.Intn(len(alphabet))]
+		}
+		input := string(buf)
+
+		// Random chunk boundaries, including empty chunks.
+		var chunks []string
+		for off := 0; off < len(input); {
+			size := rnd.Intn(9) // 0..8
+			end := off + size
+			if end > len(input) {
+				end = len(input)
+			}
+			chunks = append(chunks, input[off:end])
+			off = end
+		}
+
+		s, calls := newStreamer()
+		for _, c := range chunks {
+			s.Write([]byte(c))
+		}
+		s.Flush()
+
+		if got := reconstruct(calls()); got != input {
+			t.Fatalf("iteration %d: reconstructed %q, want %q (chunks %q)", iter, got, input, chunks)
+		}
+	}
+}
+
+// fuzzChunkInvariant compares whole-input detection against every 2-way split
+// of the same bytes, using valid addresses only as the oracle.
+func fuzzChunkInvariant(t *testing.T, input []byte) {
+	t.Helper()
+	want := validAddrSeq(string(input))
+
+	for split := 0; split <= len(input); split++ {
+		got := validAddrSeq(string(input[:split]), string(input[split:]))
+		if formatAddrSeq(got) != formatAddrSeq(want) {
+			t.Fatalf("split at %d of %q: addresses %s, want %s (whole input)",
+				split, input, formatAddrSeq(got), formatAddrSeq(want))
+		}
+	}
+}
+
+func FuzzChunkInvariantIPs(f *testing.F) {
+	for _, tc := range chunkInvarianceCorpus() {
+		f.Add([]byte(tc.input))
+	}
+	f.Add([]byte(oversizeRun + "g1.2.3.4"))
+	f.Add([]byte(oversizeRun + "-::1"))
+	f.Add([]byte(oversizeRun + "eth0 ::1%eth0"))
+	// Runs that enter overflow while a zone is pending. Without these seeds the
+	// corpus is zone-blind and only mutation reaches the zone-context overflow
+	// class, which is how Defect C survived the first pass.
+	f.Add([]byte("%" + strings.Repeat("e", 62) + "::"))
+	f.Add([]byte("::1%" + strings.Repeat("eth0", 15) + "::"))
+	f.Fuzz(func(t *testing.T, input []byte) {
+		fuzzChunkInvariant(t, input)
+	})
+}

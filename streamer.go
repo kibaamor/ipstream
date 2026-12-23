@@ -377,7 +377,10 @@ func (s *Streamer) Write(p []byte) {
 		// The entire p was consumed by the scan loop (i == pLen).
 		// No delimiter was found -> the token crosses a Write boundary.
 		default:
-			s.carrier = append(s.carrier, p[:i]...)
+			// The scan consumed all of p, so i == pLen: appending the
+			// whole slice is equivalent to append(p[:i]...) and needs no
+			// bounds check.
+			s.carrier = append(s.carrier, p...)
 		}
 
 		p = p[i:]
@@ -505,6 +508,11 @@ func (s *Streamer) emitToken(raw []byte) {
 			}
 
 			if pctIdx >= minIPv6Len &&
+				// pctIdx <= rawLen-2 holds by construction: the backward
+				// search starts at rawLen-2 and only decrements. Stating
+				// it lets the compiler prove the raw[pctIdx-1] and
+				// raw[pctIdx+1] accesses below are in bounds.
+				pctIdx <= rawLen-2 &&
 				pctIdx >= rawLen-maxIPv6ZoneLen-1 &&
 				(tbl[raw[pctIdx-1]]&ctHexOrColon) != 0 &&
 				(tbl[raw[pctIdx+1]]&ctIPv6ZoneChar) != 0 {

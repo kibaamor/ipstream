@@ -3,6 +3,7 @@ package ipstream_test
 import (
 	"math/rand"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -210,23 +211,6 @@ func runChunks(chunks ...string) []call {
 	return calls()
 }
 
-// equalSegments reports whether two segment slices are identical. It is used instead
-// of joining with a sentinel byte: a join cannot distinguish one segment
-// containing that byte from several segments around it, and the Streamer does
-// emit NUL-bearing segments when the input contains NUL. Written out rather than
-// using slices.Equal because go.mod declares Go 1.20, and "slices" is Go 1.21.
-func equalSegments(got, want []string) bool {
-	if len(got) != len(want) {
-		return false
-	}
-	for i := range got {
-		if got[i] != want[i] {
-			return false
-		}
-	}
-	return true
-}
-
 // assertSegments checks that the non-IP segments emitted before the first
 // valid address match want, in order.
 func assertSegments(t *testing.T, label string, calls []call, want []string) {
@@ -238,7 +222,7 @@ func assertSegments(t *testing.T, label string, calls []call, want []string) {
 		}
 		got = append(got, c.raw)
 	}
-	if !equalSegments(got, want) {
+	if !slices.Equal(got, want) {
 		t.Errorf("%s: non-IP segmentation before the address = %q, want %q", label, got, want)
 	}
 }
@@ -528,7 +512,7 @@ func TestReconstructInvariantRandomChunking(t *testing.T) {
 	}
 	rnd := rand.New(rand.NewSource(0x5eed)) //nolint:gosec // deterministic test seed
 
-	for iter := 0; iter < 500; iter++ {
+	for iter := range 500 {
 		n := rnd.Intn(120)
 		buf := make([]byte, n)
 		for i := range buf {
@@ -540,10 +524,7 @@ func TestReconstructInvariantRandomChunking(t *testing.T) {
 		var chunks []string
 		for off := 0; off < len(input); {
 			size := rnd.Intn(9) // 0..8
-			end := off + size
-			if end > len(input) {
-				end = len(input)
-			}
+			end := min(off+size, len(input))
 			chunks = append(chunks, input[off:end])
 			off = end
 		}

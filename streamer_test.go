@@ -3,6 +3,7 @@ package ipstream_test
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -658,7 +659,7 @@ func TestStreaming_ByteByByte(t *testing.T) {
 	want := netip.MustParseAddr("10.20.30.40")
 
 	s, calls := newStreamer()
-	for i := 0; i < len(input); i++ {
+	for i := range len(input) {
 		s.Write([]byte{input[i]})
 	}
 	s.Flush()
@@ -1237,7 +1238,7 @@ func TestIPv4Port_SplitAtColonAcrossWrites(t *testing.T) {
 	}
 	for _, sp := range splits {
 		got := runChunks(sp.a, sp.b)
-		if !equalSegments(raws(got), wantSegments) {
+		if !slices.Equal(raws(got), wantSegments) {
 			t.Errorf("chunks %q|%q: segments differ from whole input:\n got %q\nwant %q",
 				sp.a, sp.b, raws(got), wantSegments)
 		}
@@ -1570,4 +1571,39 @@ func ExampleStreamer_Writer() {
 	// Output:
 	// 10.0.0.1
 	// ::1
+}
+
+func TestZoneNotAliasedWithReusedBuffer(t *testing.T) {
+	buf := []byte("x fe80::1%eth0_ y")
+	s, calls := newStreamer()
+	s.Write(buf)
+	s.Flush()
+
+	var got netip.Addr
+	found := false
+	for _, c := range calls() {
+		if c.raw == "fe80::1%eth0_" {
+			got, found = c.addr, true
+		}
+	}
+	if !found {
+		t.Fatalf("fe80::1%%eth0_ segment not emitted; calls: %+v", calls())
+	}
+	if !got.IsValid() {
+		t.Fatalf("fe80::1%%eth0_ not emitted as valid; calls: %+v", calls())
+	}
+
+	for i := range buf {
+		buf[i] = 'X'
+	}
+
+	if zone := got.Zone(); zone != "eth0_" {
+		t.Errorf("Zone() after buffer reuse = %q, want %q", zone, "eth0_")
+	}
+	if s := got.String(); s != "fe80::1%eth0_" {
+		t.Errorf("String() after buffer reuse = %q, want %q", s, "fe80::1%eth0_")
+	}
+	if want := netip.MustParseAddr("fe80::1%eth0_"); got != want {
+		t.Errorf("addr after buffer reuse = %v, want %v", got, want)
+	}
 }

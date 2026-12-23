@@ -21,7 +21,7 @@ const (
 var charType [256]byte
 
 func init() {
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		c := byte(i)
 		switch {
 		case c >= '0' && c <= '9':

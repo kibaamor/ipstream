@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math/rand"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/kibaamor/ipstream"
@@ -43,7 +44,7 @@ const e2eSprinkleAlphabet = "0123456789abcdefABCDEF:.%_-~ xyz="
 func genE2EInput(rnd *rand.Rand) []byte {
 	var buf []byte
 	pieces := 5 + rnd.Intn(25)
-	for j := 0; j < pieces; j++ {
+	for range pieces {
 		if rnd.Intn(2) == 0 {
 			buf = append(buf, ' ')
 			buf = append(buf, e2eIPForms[rnd.Intn(len(e2eIPForms))]...)
@@ -70,14 +71,11 @@ func runE2E(t *testing.T, input []byte, rnd *rand.Rand) []e2eSegment {
 	t.Helper()
 	var segments []e2eSegment
 	s := ipstream.NewStreamer(ipstream.HandleFunc(func(raw []byte, addr netip.Addr) {
-		segments = append(segments, e2eSegment{raw: append([]byte(nil), raw...), addr: addr})
+		segments = append(segments, e2eSegment{raw: slices.Clone(raw), addr: addr})
 	}))
 	p := input
 	for len(p) > 0 {
-		cs := 1 + rnd.Intn(64)
-		if cs > len(p) {
-			cs = len(p)
-		}
+		cs := min(1+rnd.Intn(64), len(p))
 		s.Write(p[:cs])
 		p = p[cs:]
 	}
@@ -100,12 +98,12 @@ func runE2E(t *testing.T, input []byte, rnd *rand.Rand) []e2eSegment {
 func TestIPv6E2EDifferentialProperty(t *testing.T) {
 	rnd := rand.New(rand.NewSource(31337)) //nolint:gosec // deterministic test seed
 	const inputs = 10000
-	for i := 0; i < inputs; i++ {
+	for i := range inputs {
 		input := genE2EInput(rnd)
 		segments := runE2E(t, input, rnd)
 
 		for _, seg := range segments {
-			if !bytes.Contains(seg.raw, []byte{':'}) {
+			if !bytes.ContainsRune(seg.raw, ':') {
 				continue // IPv4-only and non-IP segments are out of this contract
 			}
 			want, wantErr := netip.ParseAddr(string(seg.raw))
@@ -116,7 +114,7 @@ func TestIPv6E2EDifferentialProperty(t *testing.T) {
 				if want != seg.addr {
 					t.Fatalf("input %d: segment %q emitted %v, netip says %v", i, seg.raw, seg.addr, want)
 				}
-			} else if wantErr == nil && !bytes.Contains(seg.raw, []byte{'%'}) {
+			} else if wantErr == nil && !bytes.ContainsRune(seg.raw, '%') {
 				t.Fatalf("input %d: segment %q is a valid address per netip (%v) but was emitted invalid", i, seg.raw, want)
 			}
 		}

@@ -332,7 +332,7 @@ func genMutatedToken(rnd *rand.Rand) []byte {
 func genToken(rnd *rand.Rand) []byte {
 	var b []byte
 	addrLen := rnd.Intn(40) // 0..39
-	for i := 0; i < addrLen; i++ {
+	for range addrLen {
 		switch rnd.Intn(10) {
 		case 0, 1, 2, 3:
 			b = append(b, byte(rnd.Intn(10)+'0')) //nolint:gosec // digit-biased; value < 256
@@ -348,7 +348,7 @@ func genToken(rnd *rand.Rand) []byte {
 		b = append(b, '%')
 		zoneLen := rnd.Intn(18) // 0..17 (includes empty and too-long zones)
 		const zoneChars = "0123456789abcdefABCDEFghijklmnopqrstuvwxyzGHIJKLMNOPQRSTUVWXYZ_.-~"
-		for i := 0; i < zoneLen; i++ {
+		for range zoneLen {
 			b = append(b, zoneChars[rnd.Intn(len(zoneChars))])
 		}
 	}
@@ -362,7 +362,7 @@ func genToken(rnd *rand.Rand) []byte {
 func TestIPv6DifferentialRandom(t *testing.T) {
 	rnd := rand.New(rand.NewSource(20261222)) //nolint:gosec // deterministic test seed
 	checked := 0
-	for i := 0; i < 3000000; i++ {
+	for i := range 3000000 {
 		var raw []byte
 		if i%3 == 0 {
 			raw = genMutatedToken(rnd)

@@ -11,7 +11,7 @@ package ipstream
 import (
 	"io"
 	"net/netip"
-	"unsafe"
+	"slices"
 )
 
 const (
@@ -640,20 +640,15 @@ func parseIPv6Fast(raw []byte, pctIdx int) (netip.Addr, bool) {
 		// Only [ellipsis, i) holds stale group bytes; everything at or above
 		// i was never written (ip starts zeroed), so the zero-fill shrinks to
 		// the overlap. For a lone leading "::" (i == 0) it is empty.
-		clearEnd := ellipsis + zeros
-		if clearEnd > i {
-			clearEnd = i
-		}
-		for j := ellipsis; j < clearEnd; j++ {
-			ip[j] = 0
-		}
+		clearEnd := min(ellipsis+zeros, i)
+		clear(ip[ellipsis:clearEnd])
 	} else if ellipsis >= 0 {
 		return netip.Addr{}, false
 	}
 
 	addr := netip.AddrFrom16(ip)
 	if pctIdx >= 0 {
-		addr = addr.WithZone(unsafe.String(&raw[pctIdx+1], len(raw)-pctIdx-1)) //nolint:gosec // raw is a caller-provided token; pctIdx was validated by the pre-filter
+		addr = addr.WithZone(string(raw[pctIdx+1:]))
 	}
 	return addr, true
 }
@@ -668,8 +663,8 @@ func parseIPv6Fast(raw []byte, pctIdx int) (netip.Addr, bool) {
 // branch requires colonCount >= 2), but it is the safe answer for any other
 // caller.
 func dottedTailValid(raw []byte) bool {
-	for i := len(raw) - 1; i >= 0; i-- {
-		if raw[i] == ':' {
+	for i, c := range slices.Backward(raw) {
+		if c == ':' {
 			_, ok := parseIPv4Fast(raw[i+1:])
 			recordParseIPv4Fast(ok)
 			return ok

@@ -21,7 +21,7 @@ func benchmarkWrite(b *testing.B, input []byte) {
 	b.ReportAllocs()
 	resetBenchParseStats()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for range b.N {
 		s := NewStreamer(HandleFunc(benchHandle))
 		s.Write(input)
 		s.Flush()
@@ -35,7 +35,7 @@ func benchmarkWriteChunks(b *testing.B, data []byte, chunks [][]byte) {
 	b.ReportAllocs()
 	resetBenchParseStats()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for range b.N {
 		s := NewStreamer(HandleFunc(benchHandle))
 		for _, chunk := range chunks {
 			s.Write(chunk)
@@ -49,10 +49,7 @@ func benchmarkWriteChunks(b *testing.B, data []byte, chunks [][]byte) {
 func fixedChunks(data []byte, size int) [][]byte {
 	chunks := make([][]byte, 0, len(data)/size+1)
 	for off := 0; off < len(data); off += size {
-		end := off + size
-		if end > len(data) {
-			end = len(data)
-		}
+		end := min(off+size, len(data))
 		chunks = append(chunks, data[off:end])
 	}
 	return chunks
@@ -64,7 +61,7 @@ func benchmarkWriteByteByByte(b *testing.B, data []byte) {
 	b.ReportAllocs()
 	resetBenchParseStats()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for range b.N {
 		s := NewStreamer(HandleFunc(benchHandle))
 		for _, c := range data {
 			buf[0] = c
@@ -81,7 +78,7 @@ func benchmarkWriteSplitAt(b *testing.B, data []byte, split int) {
 	b.ReportAllocs()
 	resetBenchParseStats()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for range b.N {
 		s := NewStreamer(HandleFunc(benchHandle))
 		s.Write(data[:split])
 		s.Write(data[split:])

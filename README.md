@@ -64,7 +64,7 @@ The Go library scans arbitrary chunks and reports both IP and non-IP segments to
 
 ### Install
 
-Requires Go 1.20 or later.
+Requires Go 1.23 or later.
 
 ```bash
 go get github.com/kibaamor/ipstream
@@ -133,7 +133,7 @@ Common tasks are defined in the [Makefile](./Makefile); run `make` for the full 
 | `make bce` | Diagnostic BCE scan (never fails) |
 | `make clean` | Clear test cache and built artifacts (`.profiles` kept) |
 
-The library targets Go 1.20 compatibility; CI validates both the stable and the
+The library targets Go 1.23 compatibility; CI validates both the stable and the
 declared minimum Go version.
 
 ## Issues

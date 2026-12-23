@@ -30,7 +30,7 @@ jobs:
           go-version: "stable"
 
       - name: Vet
-        run: go vet ./...
+        run: make vet
 
       - name: Lint
         uses: golangci/golangci-lint-action@v9
@@ -38,7 +38,7 @@ jobs:
           version: latest
 
       - name: Test
-        run: go clean -testcache && go test -race -tags='ipstreamstats' -covermode=atomic -coverprofile=coverage.txt ./...
+        run: make test-ci
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5

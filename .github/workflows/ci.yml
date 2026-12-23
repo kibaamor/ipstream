@@ -23,7 +23,7 @@ jobs:
           go-version: "stable"
 
       - name: Vet
-        run: go vet ./...
+        run: make vet
 
       - name: Lint
         uses: golangci/golangci-lint-action@v9
@@ -31,9 +31,29 @@ jobs:
           version: latest
 
       - name: Test
-        run: go clean -testcache && go test -race -tags='ipstreamstats' -covermode=atomic -coverprofile=coverage.txt ./...
+        run: make test-ci
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
+
+  # Validates the Go version declared in go.mod (the library targets 1.20
+  # compatibility); toolchain-sensitive gates only — lint stays on stable.
+  ci-min-go:
+    name: CI (minimum Go)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: make vet
+
+      - name: Test
+        run: make test-ci

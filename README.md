@@ -4,11 +4,22 @@
 [![Codecov](https://codecov.io/gh/kibaamor/ipstream/branch/main/graph/badge.svg?token=tNKcOjlxLo)](https://codecov.io/gh/kibaamor/ipstream)
 [![Go Reference](https://pkg.go.dev/badge/github.com/kibaamor/ipstream.svg)](https://pkg.go.dev/github.com/kibaamor/ipstream)
 
-`ipstream` extracts IPv4 and IPv6 addresses from byte streams.
+`ipstream` is a dependency-free Go library and CLI that extracts IPv4 and IPv6 addresses from byte streams.
+
+## Behavior
+
+`ipstream` extracts IP addresses embedded in arbitrary byte streams — log lines, `key=value` pairs, JSON, or anything else. Recognition rules:
+
+- IPv4 and IPv6 are both recognized, including IPv6 zone IDs (`fe80::1%eth0`) and IPv4-mapped IPv6 (`::ffff:1.2.3.4`).
+- A colon after an IPv4 address starts a port suffix, not part of the address: `127.0.0.1:1234` extracts `127.0.0.1`. Brackets are not address characters, so `[::1]:80` extracts `::1`.
+- Ambiguous tokens resolve as addresses: `::1:80` is a single valid IPv6 address, not `::1` followed by a port.
+- Malformed candidates are never extracted: time-like tokens (`00:00:00`), out-of-range or leading-zero octets (`999.1.1.1`, `010.1.1.1`), and tokens with too many dots or colons (`1.2.3.4.5`).
+- Results do not depend on how the input is chunked: `Write` boundaries never change what is extracted.
+- The CLI prints each address exactly as it appears in the input. The library additionally exposes the canonical form: for `0:0:0:0:0:0:0:1`, `raw` preserves those bytes while `addr` prints as `::1`.
 
 ## CLI
 
-The `ipstream` command extracts IPv4 and IPv6 addresses from standard input, one per line.
+The `ipstream` command extracts IPv4 and IPv6 addresses from standard input, one per line. It exits 0 on success, 1 on an input or output error, and 2 on a usage error.
 
 ### Install
 
@@ -23,11 +34,11 @@ cd path/to/downloads
 sha256sum -c checksums.txt --ignore-missing
 ```
 
+> On macOS, use `shasum -a 256 -c checksums.txt --ignore-missing` instead.
+
 Extract the archive and place `ipstream` in your `PATH`.
 
-#### Package managers
-
-Release builds are available as GitHub Release archives and GHCR container images.
+#### Container image
 
 ```bash
 docker run --rm -i ghcr.io/kibaamor/ipstream:latest < input.log
@@ -45,19 +56,6 @@ go install github.com/kibaamor/ipstream/cmd/ipstream@latest
 ipstream < input.log
 ```
 
-Examples:
-
-```bash
-# Extract IPs from a log.
-ipstream < input.log
-
-# Show help.
-ipstream -h
-
-# Show version metadata.
-ipstream -v
-```
-
 Useful flags: `-h/--help`, `-v/--version`.
 
 ## Go Library
@@ -65,6 +63,8 @@ Useful flags: `-h/--help`, `-v/--version`.
 The Go library scans arbitrary chunks and reports both IP and non-IP segments to a handler.
 
 ### Install
+
+Requires Go 1.20 or later.
 
 ```bash
 go get github.com/kibaamor/ipstream
@@ -96,6 +96,7 @@ func main() {
 	streamer.Write([]byte("gateway=2001:db8::1"))
 	streamer.Flush() // emits the pending token; more writes are still allowed
 	streamer.Write([]byte(" next-hop=10.0.0.1 "))
+	streamer.Write([]byte(" next-hop=127.0.0.1:1234 "))
 }
 ```
 
@@ -105,7 +106,35 @@ Output:
 192.168.1.1
 2001:db8::1
 10.0.0.1
+127.0.0.1
 ```
+
+## Development
+
+Common tasks are defined in the [Makefile](./Makefile); run `make` for the full list.
+
+| Target | Description |
+|---|---|
+| `make build` | Build the CLI into `./ipstream` with version metadata |
+| `make test` | Run tests (default build) |
+| `make test-ci` | Run the CI test gate: race + `ipstreamstats` tag + coverage |
+| `make check` | Run vet, lint, build, test, and fuzz in sequence |
+| `make fuzz` | Fuzz each `FUZZ_TARGETS` target (`FUZZ_TIME` each) |
+| `make fuzz-all` | `fuzz`, then `fuzz-ipv6` (the long-campaign target) |
+| `make fuzz-ipv6` | Differential-fuzz `parseIPv6Fast` against `netip.ParseAddr` |
+| `make bench` | Run all benchmarks (`BENCH_TIME` each) |
+| `make bench-parse-stats` | Run parse-stats benchmarks (`ipstreamstats` tag) |
+| `make coverage` | Coverage reports under `.coverage/` (`ipstreamstats` tag) |
+| `make profile-cpu` | Benchmarks + CPU profile into `.profiles/<run>/` |
+| `make profile-cpu-reports` | `profile-cpu` + pprof reports + benchstat comparison |
+| `make lint` | golangci-lint on both build variants |
+| `make lint-fix` | `lint` with `--fix` applied |
+| `make vet` | `go vet` on both build variants |
+| `make bce` | Diagnostic BCE scan (never fails) |
+| `make clean` | Clear test cache and built artifacts (`.profiles` kept) |
+
+The library targets Go 1.20 compatibility; CI validates both the stable and the
+declared minimum Go version.
 
 ## Issues
 
@@ -116,5 +145,3 @@ When reporting a bug, please include the input that reproduces it, the expected 
 ## License
 
 Apache License 2.0. See [LICENSE](./LICENSE).
-
-[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fkibaamor%2Fipstream.svg?type=large)](https://app.fossa.com/projects/git%2Bgithub.com%2Fkibaamor%2Fipstream?ref=badge_large)

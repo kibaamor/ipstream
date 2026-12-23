@@ -111,30 +111,27 @@ Output:
 
 ## Development
 
-Common tasks are defined in the [Makefile](./Makefile); run `make` for the full list.
+Common tasks are defined in the [Makefile](./Makefile), run `make` for the full list.
 
-| Target | Description |
-|---|---|
-| `make build` | Build the CLI into `./ipstream` with version metadata |
-| `make test` | Run tests (default build) |
-| `make test-ci` | Run the CI test gate: race + `ipstreamstats` tag + coverage |
-| `make check` | Run vet, lint, build, test, and fuzz in sequence |
-| `make fuzz` | Fuzz each `FUZZ_TARGETS` target (`FUZZ_TIME` each) |
-| `make fuzz-all` | `fuzz`, then `fuzz-ipv6` (the long-campaign target) |
-| `make fuzz-ipv6` | Differential-fuzz `parseIPv6Fast` against `netip.ParseAddr` |
-| `make bench` | Run all benchmarks (`BENCH_TIME` each) |
-| `make bench-parse-stats` | Run parse-stats benchmarks (`ipstreamstats` tag) |
-| `make coverage` | Coverage reports under `.coverage/` (`ipstreamstats` tag) |
-| `make profile-cpu` | Benchmarks + CPU profile into `.profiles/<run>/` |
-| `make profile-cpu-reports` | `profile-cpu` + pprof reports + benchstat comparison |
-| `make lint` | golangci-lint on both build variants |
-| `make lint-fix` | `lint` with `--fix` applied |
-| `make vet` | `go vet` on both build variants |
-| `make bce` | Diagnostic BCE scan (never fails) |
-| `make clean` | Clear test cache and built artifacts (`.profiles` kept) |
-
-The library targets Go 1.23 compatibility; CI validates both the stable and the
-declared minimum Go version.
+| Target                     | Description                                                |
+| -------------------------- | ---------------------------------------------------------- |
+| `make build`               | Build the CLI into`./ipstream` with version metadata       |
+| `make test`                | Run tests (default build)                                  |
+| `make test-ci`             | Run the CI test gate: race +`ipstreamstats` tag + coverage |
+| `make check`               | Run vet, lint, build, test, and fuzz in sequence           |
+| `make fuzz`                | Fuzz each`FUZZ_TARGETS` target (`FUZZ_TIME` each)          |
+| `make fuzz-all`            | `fuzz`, then `fuzz-ipv6` (the long-campaign target)        |
+| `make fuzz-ipv6`           | Differential-fuzz`parseIPv6Fast` against `netip.ParseAddr` |
+| `make bench`               | Run all benchmarks (`BENCH_TIME` each)                     |
+| `make bench-parse-stats`   | Run parse-stats benchmarks (`ipstreamstats` tag)           |
+| `make coverage`            | Coverage reports under`.coverage/` (`ipstreamstats` tag)   |
+| `make profile-cpu`         | Benchmarks + CPU profile into`.profiles/<run>/`            |
+| `make profile-cpu-reports` | `profile-cpu` + pprof reports + benchstat comparison       |
+| `make lint`                | golangci-lint on both build variants                       |
+| `make lint-fix`            | `lint` with `--fix` applied                                |
+| `make vet`                 | `go vet` on both build variants                            |
+| `make bce`                 | Diagnostic BCE scan (never fails)                          |
+| `make clean`               | Clear test cache and built artifacts (`.profiles` kept)    |
 
 ## Issues
 

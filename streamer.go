@@ -159,7 +159,7 @@ func (s *Streamer) Write(p []byte) {
 	// no-op.
 	if s.overflowing && pLen > 0 {
 		i := 0
-		_ = p[pLen-1] // bounds check hint
+		_ = p[pLen-1] //nolint:gosec // bounds-check hint, index guarded by pLen > 0
 		// The class is hoisted out of the loop: it changes only when a '%'
 		// advances the zone state (at most twice per run), so the per-byte
 		// cost stays a load and a test instead of a switch on a field.

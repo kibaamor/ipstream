@@ -37,6 +37,7 @@ var parseIPv6SeedForms = []string{
 	"::ffff:1.2.3.4.5", "::ffff:999.1.1.1", "::ffff:01.2.3.4", "::ffff:1.2.3.",
 	"::ffff:1.2.3.4:", "1.2.3.4:5:6", "1:2:3:4:5:6:7::8", "::ffff:1.2.3",
 	"00000:1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:12345", "::%1",
+	"1:2:3:4:5:6:7::8.1.2.3", "1:2:3:4:5:6:7",
 	// Zoned forms.
 	"fe80::1%1", "fe80::1%eth0", "FE80::ABCD%ABC.DEF", "fe80::1%abc.def",
 	"::1%1", "1::2%a-b_c~d", "fe80::1%1234567890abcde", "fe80::1%1234567890abcdef",
@@ -260,6 +261,7 @@ var ipv6DifferentialSeeds = []string{
 	"fe80::1%abcdefabcdefabcd",
 	"::ffff:0:1.2.3.4.5",
 	"1:2:3:4:5:6:7:8:9:10",
+	"1:2:3:4:5:6:7::8.1.2.3",
 }
 
 // TestIPv6DifferentialCorpus differentials every admitted entry of the

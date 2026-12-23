@@ -116,6 +116,12 @@ var (
 	// ~41 KiB - mixed IPv4, IPv6, and plain-text fields (structured log style).
 	mixedInput = []byte(strings.Repeat("src=192.168.0.1 dst=::1 status=200 msg=ok\n", 1000))
 
+	// ~50 KiB - log lines carrying IPv4:port endpoints.
+	ipv4PortInput = []byte(strings.Repeat(
+		"2026-12-22T09:45:00+08:00 web1 app[123]: connection from 192.168.1.100:54321 accepted\n",
+		600,
+	))
+
 	// ~45 KiB - broad mix of valid IP spellings.
 	allValidIPFormsInput = []byte(strings.Repeat(
 		"0.0.0.0 255.255.255.255 :: ::1 2001:db8:: 2001:DB8::ABCD "+
@@ -144,7 +150,7 @@ var (
 	// ~33 KiB - hex-dotted tokens rejected by IPv4 digit checks.
 	falseIPv4Input = []byte(strings.Repeat("dead.beef.cafe.1 dead.beef.cafe.2 ", 1000))
 
-	// ~35 KiB - time-like tokens rejected before ParseAddr.
+	// ~35 KiB - time-like tokens rejected by the structural pre-filter.
 	timestampInput = []byte(strings.Repeat("00:00:00 01:23:45 12:59:59 23:00:01 ", 1000))
 
 	// ~39 KiB - fully-expanded IPv6.
@@ -162,7 +168,7 @@ var (
 	// ~31 KiB - compressed IPv6 addresses with embedded IPv4 dotted-quad tails.
 	dottedTailIPv6Input = []byte(strings.Repeat("::192.0.2.1 64:ff9b::192.0.2.33 ", 1000))
 
-	// ~31 KiB - colon-heavy tokens rejected before ParseAddr.
+	// ~31 KiB - colon-heavy tokens that never form a valid IPv6.
 	shortNoCompressionIPv6Input = []byte(strings.Repeat("1:2:3:4:5:6:7 00:00:00 12:34:56 ", 1000))
 
 	// ~34 KiB - zone IDs containing dots and uppercase hex letters.
@@ -186,7 +192,7 @@ var (
 	// ~42 KiB - delimiter-only input.
 	allDelimitersInput = []byte(strings.Repeat("                \n", 2500))
 
-	// ~41 KiB - one IPv4 per 512-byte block.
+	// ~41 KiB - one IPv4 per 523-byte block.
 	extremeSparseInput = []byte(strings.Repeat(strings.Repeat(" ", 511)+"192.168.1.1\n", 80))
 
 	// Length-boundary focused datasets.
@@ -223,7 +229,6 @@ var (
 	))
 )
 
-// BenchmarkWrite_DenseIPv4 measures dense IPv4 throughput.
 func BenchmarkWrite_DenseIPv4(b *testing.B) {
 	benchmarkWrite(b, denseIPv4Input)
 }
@@ -232,7 +237,6 @@ func BenchmarkWrite_DenseIPv4_NoTrailingDelimiter(b *testing.B) {
 	benchmarkWrite(b, denseIPv4NoTrailingDelimiterInput)
 }
 
-// BenchmarkWrite_DenseIPv6 measures dense IPv6 throughput.
 func BenchmarkWrite_DenseIPv6(b *testing.B) {
 	benchmarkWrite(b, denseIPv6Input)
 }
@@ -241,9 +245,12 @@ func BenchmarkWrite_DenseIPv6_NoTrailingDelimiter(b *testing.B) {
 	benchmarkWrite(b, denseIPv6NoTrailingDelimiterInput)
 }
 
-// BenchmarkWrite_Mixed measures structured-log throughput.
 func BenchmarkWrite_Mixed(b *testing.B) {
 	benchmarkWrite(b, mixedInput)
+}
+
+func BenchmarkWrite_IPv4Port(b *testing.B) {
+	benchmarkWrite(b, ipv4PortInput)
 }
 
 func BenchmarkWrite_AllValidIPForms(b *testing.B) {
@@ -254,24 +261,20 @@ func BenchmarkWrite_AllInvalidIPForms(b *testing.B) {
 	benchmarkWrite(b, allInvalidIPFormsInput)
 }
 
-// BenchmarkWrite_SparseIPs measures sparse IP throughput.
 func BenchmarkWrite_SparseIPs(b *testing.B) {
 	benchmarkWrite(b, sparseInput)
 }
 
-// BenchmarkWrite_NoIPs measures non-IP throughput.
 func BenchmarkWrite_NoIPs(b *testing.B) {
 	benchmarkWrite(b, noIPInput)
 }
 
-// BenchmarkWrite_SmallChunks measures 64-byte Write calls.
 func BenchmarkWrite_SmallChunks(b *testing.B) {
 	const chunkSize = 64
 	data := denseIPv4Input
 	benchmarkWriteChunks(b, data, fixedChunks(data, chunkSize))
 }
 
-// BenchmarkWrite_ByteByByte measures one-byte Write calls.
 func BenchmarkWrite_ByteByByte(b *testing.B) {
 	data := []byte("192.168.1.1 ::1 10.0.0.1 ")
 	benchmarkWriteByteByByte(b, data)
@@ -287,27 +290,22 @@ func BenchmarkWrite_IPv6SplitAcrossWrites(b *testing.B) {
 	benchmarkWriteSplitAfter(b, data, "2001:db8::1", len("2001:db8:"))
 }
 
-// BenchmarkWrite_FalsePositiveIPv4 measures hex-dotted rejection.
 func BenchmarkWrite_FalsePositiveIPv4(b *testing.B) {
 	benchmarkWrite(b, falseIPv4Input)
 }
 
-// BenchmarkWrite_FalsePositiveIPv6 measures time-like rejection.
 func BenchmarkWrite_FalsePositiveIPv6(b *testing.B) {
 	benchmarkWrite(b, timestampInput)
 }
 
-// BenchmarkWrite_FullyExpandedIPv6 measures full IPv6 throughput.
 func BenchmarkWrite_FullyExpandedIPv6(b *testing.B) {
 	benchmarkWrite(b, fullIPv6Input)
 }
 
-// BenchmarkWrite_IPv4MappedIPv6 measures dotted-tail IPv6 throughput.
 func BenchmarkWrite_IPv4MappedIPv6(b *testing.B) {
 	benchmarkWrite(b, mappedIPv6Input)
 }
 
-// BenchmarkWrite_ZonedIPv6 measures numeric-zone IPv6 throughput.
 func BenchmarkWrite_ZonedIPv6(b *testing.B) {
 	benchmarkWrite(b, zonedIPv6Input)
 }
@@ -328,12 +326,10 @@ func BenchmarkWrite_ZonedIPv6_DottedZone(b *testing.B) {
 	benchmarkWrite(b, dottedZoneIPv6Input)
 }
 
-// BenchmarkWrite_HexOnlyTokens measures minimum-overhead rejection.
 func BenchmarkWrite_HexOnlyTokens(b *testing.B) {
 	benchmarkWrite(b, hexOnlyInput)
 }
 
-// BenchmarkWrite_OverflowTokens measures oversized-token handling.
 func BenchmarkWrite_OverflowTokens(b *testing.B) {
 	benchmarkWrite(b, overflowTokenInput)
 }
@@ -342,22 +338,18 @@ func BenchmarkWrite_OverflowThenValidToken(b *testing.B) {
 	benchmarkWrite(b, overflowThenValidInput)
 }
 
-// BenchmarkWrite_ShortIPv6 measures minimal IPv6 parse cost.
 func BenchmarkWrite_ShortIPv6(b *testing.B) {
 	benchmarkWrite(b, shortIPv6Input)
 }
 
-// BenchmarkWrite_IPv4LeadingZero measures leading-zero rejection.
 func BenchmarkWrite_IPv4LeadingZero(b *testing.B) {
 	benchmarkWrite(b, leadingZeroIPv4Input)
 }
 
-// BenchmarkWrite_AllDelimiters measures delimiter-only overhead.
 func BenchmarkWrite_AllDelimiters(b *testing.B) {
 	benchmarkWrite(b, allDelimitersInput)
 }
 
-// BenchmarkWrite_ExtremeSparse measures mostly-delimiter input.
 func BenchmarkWrite_ExtremeSparse(b *testing.B) {
 	benchmarkWrite(b, extremeSparseInput)
 }

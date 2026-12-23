@@ -33,6 +33,15 @@ func reconstruct(calls []call) string {
 	return b.String()
 }
 
+// raws returns the raw fields of calls in order, for segment-level comparison.
+func raws(calls []call) []string {
+	out := make([]string, len(calls))
+	for i, c := range calls {
+		out[i] = c.raw
+	}
+	return out
+}
+
 // writeAll writes in one shot and flushes the streamer.
 func writeAll(t *testing.T, s *ipstream.Streamer, input string) {
 	t.Helper()
@@ -136,7 +145,11 @@ func mustAddr(s string) netip.Addr {
 	return a
 }
 
-const maxCandidateTokenLen = len("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255%1234567890abcde")
+// maxTokenLen mirrors the scanner's unexported maxTokenLen: the longest IP
+// spelling it supports, an IPv6 address with a 15-byte zone. Derived from
+// the literal spelling because the internal constant is not visible from
+// this package; the exact-boundary tests below pin behavior at it.
+const maxTokenLen = len("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255%1234567890abcde")
 
 // --- Basics ---
 
@@ -183,7 +196,7 @@ func TestIPv4_Valid(t *testing.T) {
 	}
 }
 
-func TestIPv4_WrongDotCount_EmittedAsFalse(t *testing.T) {
+func TestIPv4_WrongDotCount_EmittedInvalid(t *testing.T) {
 	tests := []struct {
 		name  string
 		token string
@@ -200,7 +213,7 @@ func TestIPv4_WrongDotCount_EmittedAsFalse(t *testing.T) {
 	}
 }
 
-func TestIPv4_ParseFails_EmittedAsFalse(t *testing.T) {
+func TestIPv4_ParseFails_EmittedInvalid(t *testing.T) {
 	// Exactly 3 dots but rejected by the IPv4 parser.
 	tokens := []string{
 		"999.999.999.999",
@@ -223,8 +236,8 @@ func TestIPv6_Valid(t *testing.T) {
 		"::1",
 		"fe80::1",
 		"2001:db8::1",
-		"2001:db8:0:0:0:0:0:1", // 7 colons - upper bound of heuristic
-		"::ffff:192.168.1.1",   // IPv4-mapped; dotCount=3 triggers heuristic
+		"2001:db8:0:0:0:0:0:1", // 7 colons - upper bound of the pre-filter
+		"::ffff:192.168.1.1",   // IPv4-mapped; dotCount=3 triggers the pre-filter
 	}
 	for _, addr := range tests {
 		t.Run(addr, func(t *testing.T) {
@@ -251,6 +264,22 @@ func TestIPv6_AdditionalValidForms(t *testing.T) {
 func TestIPv6_WithZone(t *testing.T) {
 	addr := "fe80::1%1" // zone "1"
 	assertTokenAddr(t, addr, addr)
+}
+
+// TestIPv6_EightColonCompressedForms covers the maximum valid colon count:
+// 7 explicit groups plus one "::" compression reach 8 colons. The pre-filter
+// bound used to be 7, which silently dropped the leading and trailing forms.
+func TestIPv6_EightColonCompressedForms(t *testing.T) {
+	tests := []struct{ token, want string }{
+		{"::1:2:3:4:5:6:7", "0:1:2:3:4:5:6:7"},
+		{"1:2:3:4:5:6:7::", "1:2:3:4:5:6:7:0"},
+		{"1::2:3:4:5:6:7", "1:0:2:3:4:5:6:7"}, // middle :: stays at 7 colons
+	}
+	for _, tt := range tests {
+		t.Run(tt.token, func(t *testing.T) {
+			assertTokenAddr(t, tt.token, tt.want)
+		})
+	}
 }
 
 func TestIPv6_WithZoneAdditionalValidForms(t *testing.T) {
@@ -360,7 +389,7 @@ func TestIPForms_ComprehensiveValidAndInvalid(t *testing.T) {
 	}
 }
 
-func TestIPv6_WrongColonCount_EmittedAsFalse(t *testing.T) {
+func TestIPv6_WrongColonCount_EmittedInvalid(t *testing.T) {
 	tests := []struct {
 		name  string
 		token string
@@ -375,8 +404,7 @@ func TestIPv6_WrongColonCount_EmittedAsFalse(t *testing.T) {
 	}
 }
 
-func TestIPv6_ParseFails_EmittedAsFalse(t *testing.T) {
-	// Malformed IPv6-like tokens must be emitted with valid=false.
+func TestIPv6_ParseFails_EmittedInvalid(t *testing.T) {
 	tokens := []string{":::", "::::", "%1", "%abc", "1:2:3:4:5:6:7"}
 	for _, tok := range tokens {
 		t.Run(tok, func(t *testing.T) {
@@ -387,7 +415,7 @@ func TestIPv6_ParseFails_EmittedAsFalse(t *testing.T) {
 
 // --- Non-IP segments ---
 
-func TestNonIPOnly_AllEmittedAsFalse(t *testing.T) {
+func TestNonIPOnly_AllEmittedInvalid(t *testing.T) {
 	s, calls := newStreamer()
 	writeAll(t, s, ", , ; \n\t")
 	for _, c := range calls() {
@@ -644,7 +672,6 @@ func TestStreaming_ByteByByte(t *testing.T) {
 }
 
 func TestStreaming_NonIPBetweenChunks_TerminatesToken(t *testing.T) {
-	// A non-IP byte terminates the carried token.
 	s, calls := newStreamer()
 	s.Write([]byte("192.168"))
 	s.Write([]byte(" 1.1 ")) // space terminates "192.168"
@@ -664,8 +691,8 @@ func TestStreaming_NonIPBetweenChunks_TerminatesToken(t *testing.T) {
 
 // --- maxTokenLen ---
 
-func TestOversizedToken_EmittedAsFalse(t *testing.T) {
-	tok := strings.Repeat("a", maxCandidateTokenLen+1) // 'a'-'f' are valid IP chars (hex digits)
+func TestOversizedToken_EmittedInvalid(t *testing.T) {
+	tok := strings.Repeat("a", maxTokenLen+1) // 'a'-'f' are valid IP chars (hex digits)
 	s, calls := newStreamer()
 	writeAll(t, s, " "+tok+" ")
 	found := false
@@ -684,29 +711,28 @@ func TestOversizedToken_EmittedAsFalse(t *testing.T) {
 
 func TestOversizedToken_CarrierFlushedFirst(t *testing.T) {
 	prefix := "192" // 3 bytes in carrier after first write
-	bulk := strings.Repeat("a", maxCandidateTokenLen-len(prefix))
+	bulk := strings.Repeat("a", maxTokenLen-len(prefix))
 	s, calls := newStreamer()
 	s.Write([]byte(prefix))     // carrier = "192"
 	s.Write([]byte("." + bulk)) // carrier + current chunk exceeds maxTokenLen
 	s.Flush()
 
 	gotCalls := calls()
-	raws := make([]string, 0, len(gotCalls))
 	for _, c := range gotCalls {
-		raws = append(raws, c.raw)
 		if c.addr.IsValid() {
 			t.Errorf("expected all calls to be valid=false in this scenario, got valid=true for %q addr=%v", c.raw, c.addr)
 		}
 	}
-	if len(raws) < 2 {
-		t.Errorf("expected at least 2 calls (carrier + bulk), got %d: %v", len(raws), raws)
+	gotRaws := raws(gotCalls)
+	if len(gotRaws) < 2 {
+		t.Fatalf("expected at least 2 calls (carrier + bulk), got %d: %v", len(gotRaws), gotRaws)
 	}
-	if raws[0] != prefix {
-		t.Errorf("first call raw=%q, want %q", raws[0], prefix)
+	if gotRaws[0] != prefix {
+		t.Errorf("first call raw=%q, want %q", gotRaws[0], prefix)
 	}
 	wantBulk := "." + bulk
-	if raws[1] != wantBulk {
-		t.Errorf("second call raw=%q (len %d), want %q (len %d)", raws[1], len(raws[1]), wantBulk, len(wantBulk))
+	if gotRaws[1] != wantBulk {
+		t.Errorf("second call raw=%q (len %d), want %q (len %d)", gotRaws[1], len(gotRaws[1]), wantBulk, len(wantBulk))
 	}
 }
 
@@ -736,7 +762,7 @@ func TestMultipleIPsInOneWrite(t *testing.T) {
 // --- Token shape edge cases ---
 
 func TestMaxTokenLen_ExactBoundary(t *testing.T) {
-	tok := strings.Repeat("a", maxCandidateTokenLen) // 'a' is a hex IP char; no dots/colons -> valid=false
+	tok := strings.Repeat("a", maxTokenLen) // 'a' is a hex IP char; no dots/colons -> valid=false
 	s, calls := newStreamer()
 	writeAll(t, s, " "+tok+" ")
 	found := false
@@ -774,7 +800,6 @@ func TestToken_TrailingDot(t *testing.T) {
 }
 
 func TestIPv4_LeadingZero_ParseFails(t *testing.T) {
-	// IPv4 octets with leading zeros are rejected.
 	tokens := []string{"01.2.3.4", "1.02.3.4", "1.2.03.4", "1.2.3.04"}
 	for _, tok := range tokens {
 		t.Run(tok, func(t *testing.T) {
@@ -783,12 +808,12 @@ func TestIPv4_LeadingZero_ParseFails(t *testing.T) {
 	}
 }
 
-func TestIPv6_TwoPctSigns_HeuristicRejects(t *testing.T) {
+func TestIPv6_TwoPctSigns_PreFilterRejects(t *testing.T) {
 	tok := "::1%2%3" // colonCount=2, pctCount=2
 	assertTokenValid(t, tok, false)
 }
 
-func TestToken_MixedDotsAndColons_HeuristicRejects(t *testing.T) {
+func TestToken_MixedDotsAndColons_PreFilterRejects(t *testing.T) {
 	tok := "1:2.3.4"
 	assertTokenValid(t, tok, false)
 }
@@ -824,7 +849,7 @@ func TestStreaming_IPv6DoubleColonAcrossWriteBoundary(t *testing.T) {
 	}
 }
 
-func TestFlush_IncompleteTokenEmittedAsFalse(t *testing.T) {
+func TestFlush_IncompleteTokenEmittedInvalid(t *testing.T) {
 	s, calls := newStreamer()
 	s.Write([]byte("192.168")) // 2 dots, incomplete
 	s.Flush()                  // forces "192.168" out as valid=false; resets counters
@@ -849,7 +874,7 @@ func TestFlush_IncompleteTokenEmittedAsFalse(t *testing.T) {
 	}
 }
 
-func TestFlush_IncompleteIPv6TokenEmittedAsFalse(t *testing.T) {
+func TestFlush_IncompleteIPv6TokenEmittedInvalid(t *testing.T) {
 	s, calls := newStreamer()
 	s.Write([]byte("2001:db8"))
 	s.Flush()
@@ -916,7 +941,7 @@ func TestIPDetection_ConsistentAcrossSplitPoints(t *testing.T) {
 // --- Overflow counter reset (state must not leak into the next token) ---
 
 func TestOversizedToken_CountersResetAfterOverflow(t *testing.T) {
-	oversize := strings.Repeat("1", maxCandidateTokenLen/2) + "." + strings.Repeat("1", maxCandidateTokenLen/2+1)
+	oversize := strings.Repeat("1", maxTokenLen/2) + "." + strings.Repeat("1", maxTokenLen/2+1)
 	s, calls := newStreamer()
 	writeChunks(t, s, oversize, " 1.2.3.4 ")
 
@@ -927,7 +952,7 @@ func TestOversizedToken_CountersResetAfterOverflow(t *testing.T) {
 
 func TestOversizedToken_ContinuationUntilDelimiterStaysFalse(t *testing.T) {
 	s, calls := newStreamer()
-	oversize := strings.Repeat("a", maxCandidateTokenLen+1)
+	oversize := strings.Repeat("a", maxTokenLen+1)
 
 	writeChunks(t, s, oversize, "1.2.3.4 ")
 
@@ -950,7 +975,7 @@ func TestOversizedToken_ContinuationUntilDelimiterStaysFalse(t *testing.T) {
 
 func TestOversizedZonedIPv6_Eth0ContinuationUntilDelimiterStaysFalse(t *testing.T) {
 	s, calls := newStreamer()
-	oversize := "::1%" + strings.Repeat("eth0", maxCandidateTokenLen/4+1)
+	oversize := "::1%" + strings.Repeat("eth0", maxTokenLen/4+1)
 
 	writeChunks(t, s, oversize, "eth0 ::1%eth0 ")
 
@@ -973,7 +998,7 @@ func TestOversizedZonedIPv6_Eth0ContinuationUntilDelimiterStaysFalse(t *testing.
 
 func TestOversizedToken_ResumesParsingAfterDelimiterInSameWrite(t *testing.T) {
 	s, calls := newStreamer()
-	oversize := strings.Repeat("a", maxCandidateTokenLen+1)
+	oversize := strings.Repeat("a", maxTokenLen+1)
 
 	writeChunks(t, s, oversize, "abc 1.2.3.4")
 
@@ -991,7 +1016,7 @@ func TestInvalid_AlwaysZeroAddr(t *testing.T) {
 	inputs := []string{
 		" , ; \t\n ",        // pure non-IP bytes
 		" 999.999.999.999 ", // octet overflow
-		" 1:2 ",             // 1 colon, heuristic fails
+		" 1:2 ",             // 1 colon, pre-filter fails
 		" ::: ",             // maxColonRun > 2
 		" 1.2.3. ",          // trailing dot
 		" aaaaaa ",          // hex chars, no dots/colons
@@ -1052,14 +1077,9 @@ func TestToken_OnlyColon(t *testing.T) {
 	assertTokenValid(t, ":", false)
 }
 
-// --- Both heuristics fire simultaneously ---
+// --- Both pre-filters fire simultaneously ---
 
-func TestToken_ThreeDotsAndTwoColons_ParseFails(t *testing.T) {
-	tok := "1.2.3.4::1"
-	assertTokenValid(t, tok, false)
-}
-
-func TestDottedIPv6Tail_HeuristicRejectsInvalidColonShape(t *testing.T) {
+func TestDottedIPv6Tail_PreFilterRejectsInvalidColonShape(t *testing.T) {
 	tests := []struct {
 		name  string
 		token string
@@ -1086,25 +1106,201 @@ func TestIPv4_ThreeDots_TwoPcts_ParseFails(t *testing.T) {
 	assertTokenValid(t, tok, false)
 }
 
+// --- IPv4:port boundary ---
+
+func TestToken_ThreeDotsAndTwoColons_SplitsIPv4Port(t *testing.T) {
+	for _, tt := range tokenBoundaryInputs("1.2.3.4::1") {
+		t.Run(tt.name, func(t *testing.T) {
+			s, calls := newStreamer()
+			writeAll(t, s, tt.input)
+
+			for _, want := range []string{"1.2.3.4", "::1"} {
+				if !findAddr(calls(), mustAddr(want)) {
+					t.Fatalf("addr %s not found for input %q; calls: %+v", want, tt.input, calls())
+				}
+			}
+			if got := reconstruct(calls()); got != tt.input {
+				t.Errorf("reconstruct=%q, want %q", got, tt.input)
+			}
+		})
+	}
+}
+
+func TestIPv4Port_CorpusLines(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{
+			name:  "ray",
+			input: "Dec 21 14:57:45 xxx yyy[5693]: 2006-03-21 14:57:45.827928 [Info] transport/internet/tcp: REALITY: processed invalid connection from 1.2.2.3:38896: server name mismatch: c.com",
+			want:  []string{"1.2.2.3"},
+		},
+		{
+			name:  "haproxy_tcplog",
+			input: `2026-12-22T09:45:00.123456+08:00 web1 haproxy[123]: 203.0.113.10:54321 [22/Dec/2026:09:45:00.123] fe be/srv1 0/0/0/15/20 200 512 15/15/15 0/0/0/1 0/0 "GET / HTTP/1.1" "curl/8.4.0"`,
+			want:  []string{"203.0.113.10"},
+		},
+		{
+			name:  "mongod_connection_accepted",
+			input: "2026-12-22T09:45:00.123+08:00 I NETWORK  [listener] connection accepted from 203.0.113.10:54321 #5 (1 connection now open)",
+			want:  []string{"203.0.113.10"},
+		},
+		{
+			name:  "alb_access",
+			input: `h2 2026-12-22T09:45:00.123456Z app/web1/abc123 203.0.113.10:54321 192.0.2.1:80 0.001 0.002 0.003 200 200 100 200 "GET https://example.com/ HTTP/1.1" "curl/8.4.0" TLSv1.2`,
+			want:  []string{"203.0.113.10", "192.0.2.1"},
+		},
+		{
+			name:  "go_dial_error",
+			input: "2026-12-22 09:45:00 ERROR dial tcp 192.0.2.1:443: connect: connection refused",
+			want:  []string{"192.0.2.1"},
+		},
+		{
+			name:  "go_read_error",
+			input: "2026-12-22 09:45:00 WARN read tcp 203.0.113.10:54321->192.0.2.1:443: i/o timeout",
+			want:  []string{"203.0.113.10", "192.0.2.1"},
+		},
+		{
+			name:  "ipv4_port_at_end_of_input",
+			input: "from 10.0.0.1:443",
+			want:  []string{"10.0.0.1"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, calls := newStreamer()
+			writeAll(t, s, tt.input)
+
+			got := validAddrs(calls())
+			if len(got) != len(tt.want) {
+				t.Fatalf("valid addrs = %v, want %v; calls: %+v", got, tt.want, calls())
+			}
+			for i, want := range tt.want {
+				if got[i] != mustAddr(want) {
+					t.Errorf("addr[%d] = %v, want %s", i, got[i], want)
+				}
+			}
+			if got := reconstruct(calls()); got != tt.input {
+				t.Errorf("reconstruct=%q, want %q", got, tt.input)
+			}
+		})
+	}
+}
+
+func TestIPv4Port_Guards(t *testing.T) {
+	t.Run("invalid_prefix_not_split", func(t *testing.T) {
+		for _, tok := range []string{"999.1.1.1:80", "a1.2.3.4:80", "1.2.3:80"} {
+			t.Run(tok, func(t *testing.T) {
+				assertTokenValid(t, tok, false)
+			})
+		}
+	})
+
+	t.Run("valid_ipv6_forms_unchanged", func(t *testing.T) {
+		assertTokenAddr(t, "::ffff:1.2.3.4", "::ffff:1.2.3.4")
+		assertTokenAddr(t, "fe80::1%eth0", "fe80::1%eth0")
+	})
+
+	for _, tok := range []string{
+		"14:57:45",
+		"aa:bb:cc:dd:ee:ff:11:22:33:44:55:66:08:00",
+		"203.0.113.10.54321",
+	} {
+		t.Run(tok, func(t *testing.T) {
+			assertTokenValid(t, tok, false)
+		})
+	}
+}
+
+func TestIPv4Port_SplitAtColonAcrossWrites(t *testing.T) {
+	// A token split across Write boundaries with a non-empty carrier at the
+	// split probe exercises the carrier path of the split: the probe parses
+	// carrier+cur, and the emit reuses that parse instead of re-parsing. Every
+	// chunking must produce exactly the segments of the whole input.
+	input := "prefix 192.168.1.1:54321 end"
+	whole := runChunks(input)
+	wantAddrs := formatAddrSeq(validAddrs(whole))
+	if wantAddrs != "[192.168.1.1]" {
+		t.Fatalf("whole input addresses %s, want [192.168.1.1]", wantAddrs)
+	}
+	wantSegments := raws(whole)
+
+	splits := []struct{ a, b string }{
+		{"prefix 19", "2.168.1.1:54321 end"},
+		{"prefix 192.168", ".1.1:54321 end"}, // carrier non-empty at the probe
+		{"prefix 192.168.1.1", ":54321 end"}, // split exactly at the colon
+		{"prefix 192.168.1.1:", "54321 end"},
+		{"prefix 192.168.1.1:5432", "1 end"},
+	}
+	for _, sp := range splits {
+		got := runChunks(sp.a, sp.b)
+		if !equalSegments(raws(got), wantSegments) {
+			t.Errorf("chunks %q|%q: segments differ from whole input:\n got %q\nwant %q",
+				sp.a, sp.b, raws(got), wantSegments)
+		}
+		if gotAddrs := formatAddrSeq(validAddrs(got)); gotAddrs != wantAddrs {
+			t.Errorf("chunks %q|%q: addresses %s, want %s", sp.a, sp.b, gotAddrs, wantAddrs)
+		}
+	}
+}
+
+// --- IPv4-mapped tail pre-filter ---
+
+func TestIPv6MappedTail_FilterKeepsNetipOutcomes(t *testing.T) {
+	// The pre-filter only skips netip for tokens netip would reject anyway,
+	// so every outcome must match netip.ParseAddr for the same bytes.
+	for _, tok := range []string{
+		"::ffff:1.2.3.4",      // valid: tail parses
+		"1:2::3.4.5.6",        // valid: tail parses
+		"::192.0.2.1",         // valid: tail parses
+		"64:ff9b::192.0.2.33", // valid: tail parses
+		"::ffff:192.0.2.128",  // valid: tail parses
+	} {
+		assertTokenAddr(t, tok, tok)
+	}
+
+	for _, tok := range []string{
+		"::ffff:999.1.1.1",  // tail octet > 255
+		"::1.2.3.456",       // tail octet > 255
+		"::ffff:01.2.3.4",   // tail leading zero
+		"::ffff:1111.1.1.1", // tail too many digits
+		"1.2.3:4::5",        // dots sit before the last colon, not in the tail
+		"::ffff:1.2.3.4:",   // tail after the last colon is empty
+	} {
+		assertTokenValid(t, tok, false)
+	}
+}
+
+func TestIPv6MappedTail_ZonedBranchUntouched(t *testing.T) {
+	// The pre-filter guards the pctCount == 0 branch only; zoned tokens keep
+	// their netip outcome, including dotted zones and mapped forms with a zone.
+	assertTokenAddr(t, "fe80::1%abc.def", "fe80::1%abc.def")
+	assertTokenAddr(t, "fe80::1%a.b.c.d", "fe80::1%a.b.c.d")
+	assertTokenAddr(t, "::ffff:1.2.3.4%eth0", "::ffff:1.2.3.4%eth0")
+}
+
 // --- Carrier exactly at maxTokenLen boundary ---
 
 func TestCarrier_AtExactBoundary_ThenMoreIPChars(t *testing.T) {
 	// Overflow after a full carrier emits carrier and overflow byte separately.
-	carrierMax := strings.Repeat("a", maxCandidateTokenLen) // valid IP chars, no dots/colons
+	carrierMax := strings.Repeat("a", maxTokenLen) // valid IP chars, no dots/colons
 	s, calls := newStreamer()
 	writeChunks(t, s, carrierMax, "b ")
 
-	var raws []string
+	var matchedRaws []string
 	for _, c := range calls() {
 		if c.raw == carrierMax || c.raw == "b" {
-			raws = append(raws, c.raw)
+			matchedRaws = append(matchedRaws, c.raw)
 			if c.addr.IsValid() {
 				t.Errorf("expected valid=false for raw=%q, got valid=true", c.raw)
 			}
 		}
 	}
-	if len(raws) < 2 {
-		t.Errorf("expected at least 2 calls (carrier + overflow byte), got %d in calls: %+v", len(raws), calls())
+	if len(matchedRaws) < 2 {
+		t.Errorf("expected at least 2 calls (carrier + overflow byte), got %d in calls: %+v", len(matchedRaws), calls())
 	}
 }
 
@@ -1126,7 +1322,7 @@ func TestFlush_AllowsMoreWrites(t *testing.T) {
 	s, calls := newStreamer()
 	s.Write([]byte("1.2.3.4 "))
 	s.Flush()
-	n1 := len(calls())
+	callsBefore := len(calls())
 
 	s.Write([]byte("::1 "))
 	s.Flush()
@@ -1137,7 +1333,7 @@ func TestFlush_AllowsMoreWrites(t *testing.T) {
 	if !findAddr(calls(), mustAddr("::1")) {
 		t.Errorf("::1 not found after write-after-flush; calls: %+v", calls())
 	}
-	if len(calls()) <= n1 {
+	if len(calls()) <= callsBefore {
 		t.Errorf("no new calls after write-after-flush")
 	}
 }
@@ -1158,7 +1354,6 @@ func TestStreaming_SplitReconstructionAlwaysValid(t *testing.T) {
 // --- charType delimiter boundaries ---
 
 func TestNonIPChar_UpperNonHexNotIPChar(t *testing.T) {
-	// 'G'-'Z' are not IP chars and must act as delimiters.
 	s, calls := newStreamer()
 	writeAll(t, s, "G1.2.3.4H")
 	if !findAddr(calls(), mustAddr("1.2.3.4")) {
@@ -1170,7 +1365,6 @@ func TestNonIPChar_UpperNonHexNotIPChar(t *testing.T) {
 }
 
 func TestNonIPChar_LowerNonHexNotIPChar(t *testing.T) {
-	// 'g'-'z' are not IP chars and act as delimiters.
 	s, calls := newStreamer()
 	writeAll(t, s, "g::1z")
 	if !findAddr(calls(), mustAddr("::1")) {
@@ -1331,6 +1525,24 @@ func TestIPv6_BoundaryChars_WithZone(t *testing.T) {
 			assertTokenValid(t, tt.token, tt.valid)
 		})
 	}
+}
+
+// --- Fuzzing ---
+
+func FuzzStreamerWrite(f *testing.F) {
+	f.Add([]byte("192.168.1.1"))
+	f.Add([]byte("::1"))
+	f.Add([]byte("no ip here"))
+	f.Add([]byte(""))
+	f.Add([]byte("192.168.1.1 ::1 10.0.0.1"))
+	f.Fuzz(func(_ *testing.T, data []byte) {
+		s := ipstream.NewStreamer(ipstream.HandleFunc(func(raw []byte, addr netip.Addr) {
+			_ = raw
+			_ = addr
+		}))
+		s.Write(data)
+		s.Flush()
+	})
 }
 
 func ExampleNewStreamer() {

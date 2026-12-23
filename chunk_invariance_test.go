@@ -13,7 +13,7 @@ import (
 // oversizeRun is a run of IP characters longer than the maximum supported
 // token length. 'a' is a hex character, so it is part of the IP-character
 // class and starts an oversized candidate token.
-var oversizeRun = strings.Repeat("a", maxCandidateTokenLen+1)
+var oversizeRun = strings.Repeat("a", maxTokenLen+1)
 
 // chunkInvarianceCorpus covers the chunk-dependency classes this suite exists
 // to catch. Every input is a whole stream; the 2-way tests compare it against
@@ -36,8 +36,8 @@ func chunkInvarianceCorpus() []struct {
 		{"oversize_then_hyphen", oversizeRun + "-1.2.3.4"},
 		{"oversize_then_underscore", oversizeRun + "_1.2.3.4"},
 		{"oversize_then_tilde", oversizeRun + "~1.2.3.4"},
-		// Characters outside the IP class entirely: they delimit even under
-		// the old predicate, and must keep doing so.
+		// Characters outside every IP-character class: the main scan and the
+		// overflow skip must both delimit on them.
 		{"oversize_then_equals", oversizeRun + "=1.2.3.4"},
 		{"oversize_then_space", oversizeRun + " 1.2.3.4"},
 		{"oversize_then_dot", oversizeRun + ".1.2.3.4"},
@@ -61,6 +61,19 @@ func chunkInvarianceCorpus() []struct {
 		{"multi_pct", "fe80::1%a%b "},
 		{"multi_pct_ipv4", "1.2.3.4%5%6"},
 		{"multi_pct_trailing", "fe80::1%a%"},
+		// IPv4:port boundary: the colon may end a chunk or start one, and the
+		// address itself may span Write boundaries.
+		{"ipv4_port_colon_end", "1.2.3.4:443"},
+		{"ipv4_port_trailing_colon", "1.2.3.4:"},
+		{"ipv4_port_double_colon", "1.2.3.4::1"},
+		{"ipv4_port_invalid_prefix", "999.1.1.1:80"},
+		{"ipv4_port_in_text", "from 219.139.230.2:38896 end"},
+		// 8-colon compressed forms (7 explicit groups + one "::"): the
+		// pre-filter bound used to be 7 and dropped both.
+		{"eight_colon_leading", "::1:2:3:4:5:6:7 "},
+		{"eight_colon_trailing", "1:2:3:4:5:6:7:: "},
+		{"eight_colon_trailing_zoned", "1:2:3:4:5:6:7::%eth0 "},
+		{"eight_colon_leading_zoned", "::1:2:3:4:5:6:7%1 "},
 	}
 }
 
@@ -111,7 +124,7 @@ func assertChunkInvariant(t *testing.T, name, input string) {
 func assertChunkInvariantNWay(t *testing.T, name, input string, maxPieces int) {
 	t.Helper()
 	want := validAddrSeq(input)
-	pl := len(input)
+	inputLen := len(input)
 
 	// pieces counts the chunks already formed; cuts holds the cut offsets chosen
 	// so far. Recursion enumerates every cut subset of size 0..maxPieces-1, which
@@ -134,7 +147,7 @@ func assertChunkInvariantNWay(t *testing.T, name, input string, maxPieces int) {
 		if pieces >= maxPieces {
 			return true
 		}
-		for c := from; c <= pl; c++ {
+		for c := from; c <= inputLen; c++ {
 			if !walk(c, append(cuts, c), pieces+1) {
 				return false
 			}
@@ -153,7 +166,7 @@ func assertChunkInvariantNWay(t *testing.T, name, input string, maxPieces int) {
 func TestOversizeRunEndsAtNonIPChar(t *testing.T) {
 	runs := []struct {
 		input string
-		segs  []string // expected non-IP segmentation before the address
+		want  []string // expected non-IP segmentation before the address
 	}{
 		{oversizeRun + "g1.2.3.4", []string{oversizeRun, "g"}},
 		{oversizeRun + "-1.2.3.4", []string{oversizeRun, "-"}},
@@ -163,14 +176,14 @@ func TestOversizeRunEndsAtNonIPChar(t *testing.T) {
 
 	for _, tc := range runs {
 		t.Run(tc.input[len(oversizeRun):], func(t *testing.T) {
-			whole := run(tc.input)
+			whole := runChunks(tc.input)
 			if got := formatAddrSeq(validAddrs(whole)); got != "[1.2.3.4]" {
 				t.Fatalf("single Write: addresses %s, want [1.2.3.4] (calls %+v)", got, whole)
 			}
-			assertSegments(t, "single Write", whole, tc.segs)
+			assertSegments(t, "single Write", whole, tc.want)
 
 			// Split exactly at the end of the oversized run.
-			split := run(oversizeRun, tc.input[len(oversizeRun):])
+			split := runChunks(oversizeRun, tc.input[len(oversizeRun):])
 			if got, want := formatAddrSeq(validAddrs(split)), formatAddrSeq(validAddrs(whole)); got != want {
 				t.Fatalf("split at run boundary: addresses %s, want %s (single Write)", got, want)
 			}
@@ -178,7 +191,7 @@ func TestOversizeRunEndsAtNonIPChar(t *testing.T) {
 			// Also split inside the following address, which must join chunks.
 			inner := oversizeRun + tc.input[len(oversizeRun):len(oversizeRun)+1]
 			rest := tc.input[len(oversizeRun)+1:]
-			splitInner := run(inner, rest)
+			splitInner := runChunks(inner, rest)
 			if got, want := formatAddrSeq(validAddrs(splitInner)), formatAddrSeq(validAddrs(whole)); got != want {
 				t.Fatalf("split inside following token: addresses %s, want %s (single Write)", got, want)
 			}
@@ -186,9 +199,9 @@ func TestOversizeRunEndsAtNonIPChar(t *testing.T) {
 	}
 }
 
-// run delivers chunks (or the whole input when given one chunk) and returns
-// the recorded handler calls.
-func run(chunks ...string) []call {
+// runChunks delivers chunks (or the whole input when given one chunk) and
+// returns the recorded handler calls.
+func runChunks(chunks ...string) []call {
 	s, calls := newStreamer()
 	for _, c := range chunks {
 		s.Write([]byte(c))
@@ -197,12 +210,12 @@ func run(chunks ...string) []call {
 	return calls()
 }
 
-// equalSegs reports whether two segment slices are identical. It is used instead
+// equalSegments reports whether two segment slices are identical. It is used instead
 // of joining with a sentinel byte: a join cannot distinguish one segment
 // containing that byte from several segments around it, and the Streamer does
 // emit NUL-bearing segments when the input contains NUL. Written out rather than
 // using slices.Equal because go.mod declares Go 1.20, and "slices" is Go 1.21.
-func equalSegs(got, want []string) bool {
+func equalSegments(got, want []string) bool {
 	if len(got) != len(want) {
 		return false
 	}
@@ -225,7 +238,7 @@ func assertSegments(t *testing.T, label string, calls []call, want []string) {
 		}
 		got = append(got, c.raw)
 	}
-	if !equalSegs(got, want) {
+	if !equalSegments(got, want) {
 		t.Errorf("%s: non-IP segmentation before the address = %q, want %q", label, got, want)
 	}
 }
@@ -443,6 +456,26 @@ func TestChunkInvarianceExactExpectations(t *testing.T) {
 			input: "00:00:00",
 			want:  nil,
 		},
+		{
+			name:  "ipv4_port_colon_end",
+			input: "1.2.3.4:443",
+			want:  []string{"1.2.3.4"},
+		},
+		{
+			name:  "ipv4_port_trailing_colon",
+			input: "1.2.3.4:",
+			want:  []string{"1.2.3.4"},
+		},
+		{
+			name:  "ipv4_port_double_colon",
+			input: "1.2.3.4::1",
+			want:  []string{"1.2.3.4", "::1"},
+		},
+		{
+			name:  "ipv4_port_invalid_prefix",
+			input: "999.1.1.1:80",
+			want:  nil,
+		},
 	}
 
 	for _, tt := range tests {
@@ -463,16 +496,15 @@ func TestChunkInvarianceExactExpectations(t *testing.T) {
 // --- Long percent runs ---
 
 // TestLongPercentRuns covers oversized runs carrying far more '%' than the zone
-// state distinguishes. Both counters saturate, so no number of '%' characters can
-// wrap them back to a non-zone read: with an unsaturated uint8, 256 '%' would
-// wrap to 0 and the address following the run would be swallowed. Every one of
-// these runs is longer than maxTokenLen, so the run itself is always non-IP and
-// the address after it must be found for every chunking.
+// state distinguishes, so the saturating counters must not wrap back to a
+// non-zone read (see maxPctCount). Every one of these runs is longer than
+// maxTokenLen, so the run itself is always non-IP and the address after it
+// must be found for every chunking.
 func TestLongPercentRuns(t *testing.T) {
 	for _, n := range []int{1, 2, 3, 255, 256, 257, 511, 512, 768} {
 		input := oversizeRun + strings.Repeat("%", n) + "::1.2.3.4"
 		name := "pct_" + strconv.Itoa(n)
-		t.Run(strconv.Itoa(n), func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			if got := formatAddrSeq(validAddrSeq(input)); got != "[::102:304]" {
 				t.Fatalf("whole input: addresses %s, want [::102:304]", got)
 			}
@@ -552,6 +584,8 @@ func FuzzChunkInvariantIPs(f *testing.F) {
 	f.Add([]byte(oversizeRun + "g1.2.3.4"))
 	f.Add([]byte(oversizeRun + "-::1"))
 	f.Add([]byte(oversizeRun + "eth0 ::1%eth0"))
+	f.Add([]byte("from 219.139.230.2:38896: server name mismatch"))
+	f.Add([]byte("1.2.3.4::443"))
 	// Runs that enter overflow while a zone is pending. Without these seeds the
 	// corpus is zone-blind, and only mutation would reach the case where the
 	// overflow skip has to follow a live zone instead of the plain IP class:

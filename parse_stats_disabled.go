@@ -9,4 +9,4 @@ package ipstream
 
 func recordParseIPv4Fast(_ bool) {}
 
-func recordParseAddr(_ bool) {}
+func recordParseIPv6Fast(_ bool) {}

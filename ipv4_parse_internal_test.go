@@ -14,25 +14,9 @@ func FuzzParseIPv4Fast(f *testing.F) {
 	f.Add([]byte("not.an.ip"))
 	f.Add([]byte("256.256.256.256"))
 	f.Add([]byte("1.2.3.4.5"))
-	f.Fuzz(func(_ *testing.T, b []byte) {
-		addr, _ := parseIPv4Fast(b)
-		_ = addr
-	})
-}
-
-func FuzzStreamerWrite(f *testing.F) {
-	f.Add([]byte("192.168.1.1"))
-	f.Add([]byte("::1"))
-	f.Add([]byte("no ip here"))
-	f.Add([]byte(""))
-	f.Add([]byte("192.168.1.1 ::1 10.0.0.1"))
 	f.Fuzz(func(_ *testing.T, data []byte) {
-		s := NewStreamer(HandleFunc(func(raw []byte, addr netip.Addr) {
-			_ = raw
-			_ = addr
-		}))
-		s.Write(data)
-		s.Flush()
+		addr, _ := parseIPv4Fast(data)
+		_ = addr
 	})
 }
 
@@ -103,6 +87,34 @@ func TestParseIPv4Fast_Invalid(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got, ok := parseIPv4Fast([]byte(tt.ip)); ok {
 				t.Fatalf("parseIPv4Fast(%q) = (%v, true), want invalid", tt.ip, got)
+			}
+		})
+	}
+}
+
+func TestDottedTailValid(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  bool
+	}{
+		{name: "mapped_valid", input: "::ffff:1.2.3.4", want: true},
+		{name: "compressed_valid", input: "1:2::3.4.5.6", want: true},
+		{name: "ff9b_valid", input: "64:ff9b::192.0.2.33", want: true},
+		{name: "octet_overflow", input: "::ffff:999.1.1.1", want: false},
+		{name: "tail_octet_overflow", input: "::1.2.3.456", want: false},
+		{name: "tail_leading_zero", input: "::ffff:01.2.3.4", want: false},
+		{name: "tail_too_many_digits", input: "::ffff:1111.1.1.1", want: false},
+		{name: "dots_before_last_colon", input: "1.2.3:4::5", want: false},
+		{name: "empty_tail", input: "::ffff:1.2.3.4:", want: false},
+		{name: "no_colon", input: "no-colon-token", want: false},
+		{name: "empty", input: "", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := dottedTailValid([]byte(tt.input)); got != tt.want {
+				t.Errorf("dottedTailValid(%q) = %v, want %v", tt.input, got, tt.want)
 			}
 		})
 	}

@@ -27,6 +27,9 @@ const (
 	license  = "Apache-2.0"
 )
 
+// readBufferSize is how much input filterIPs reads at a time.
+const readBufferSize = 32 * 1024
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
@@ -83,7 +86,7 @@ func filterIPs(in io.Reader, out io.Writer) error {
 	}
 	streamer := ipstream.NewStreamer(&emitter)
 
-	buf := make([]byte, 32*1024)
+	buf := make([]byte, readBufferSize)
 	for {
 		n, err := in.Read(buf)
 		if n > 0 {

@@ -152,3 +152,19 @@ func FuzzStreamerDifferential(f *testing.F) {
 		fuzzStreamerDifferential(t, data)
 	})
 }
+
+// TestCountTokenStructure_StopsDefensivelyAtDelimiter pins the defensive
+// early return in countTokenStructure's default case. Its only callers
+// (emitOverflowRun's split-remainder paths) pass finished tokens that cannot
+// contain delimiters, so the branch is unreachable through Write. This test
+// deliberately violates that contract to lock the behavior in: a delimiter
+// stops the count instead of being misclassified as a token byte.
+func TestCountTokenStructure_StopsDefensivelyAtDelimiter(t *testing.T) {
+	// "1.2" is counted, then the space (charType 0) stops the scan: the
+	// colon in the "3:4" tail must not be counted.
+	dot, colon, maxRun, pct, colonRun := countTokenStructure([]byte("1.2 3:4"))
+	if dot != 1 || colon != 0 || maxRun != 0 || pct != 0 || colonRun != 0 {
+		t.Errorf("countTokenStructure(%q) = (dot=%d, colon=%d, maxRun=%d, pct=%d, colonRun=%d), want (1, 0, 0, 0, 0)",
+			"1.2 3:4", dot, colon, maxRun, pct, colonRun)
+	}
+}

@@ -1030,6 +1030,44 @@ func TestIPv4PortSplit_StructureCounterWraparound_StaysChunkInvariant(t *testing
 	}
 }
 
+// TestIPv4PortSplit_SplitRemainderEndsAtDelimiter_StaysChunkInvariant covers
+// the deferred-split branch where the split succeeds, the remainder fits
+// maxTokenLen, and a delimiter follows inside the same Write: emitOverflowRun
+// reports the remainder as a complete token instead of carrying it across the
+// Write boundary or flagging it oversized.
+func TestIPv4PortSplit_SplitRemainderEndsAtDelimiter_StaysChunkInvariant(t *testing.T) {
+	// Split points: the whole input (single Write); 66, where the run fills
+	// the first Write and the delimiter-only second chunk resolves the
+	// carried remainder; and 30, 8, 1, where the overflow fires in the
+	// second Write with the delimiter still inside it under 30-, 8-, and
+	// 1-byte carriers.
+	input := "1.2.3.4:" + strings.Repeat("0", 54) + "00:: tail"
+	wantAddrs := []netip.Addr{mustAddr("1.2.3.4")}
+
+	for _, split := range []int{len(input), 66, 30, 8, 1} {
+		t.Run(fmt.Sprintf("split_at_%d", split), func(t *testing.T) {
+			s, calls := newStreamer()
+			if split >= len(input) {
+				writeAll(t, s, input)
+			} else {
+				writeChunks(t, s, input[:split], input[split:])
+			}
+			got := validAddrs(calls())
+			if len(got) != len(wantAddrs) {
+				t.Fatalf("addrs = %v, want %v; calls: %+v", got, wantAddrs, calls())
+			}
+			for i := range wantAddrs {
+				if got[i] != wantAddrs[i] {
+					t.Errorf("addr[%d] = %v, want %v", i, got[i], wantAddrs[i])
+				}
+			}
+			if got := reconstruct(calls()); got != input {
+				t.Errorf("reconstruct = %q, want %q", got, input)
+			}
+		})
+	}
+}
+
 func TestOversizedZonedIPv6_Eth0ContinuationUntilDelimiterStaysFalse(t *testing.T) {
 	s, calls := newStreamer()
 	oversize := "::1%" + strings.Repeat("eth0", maxTokenLen/4+1)
@@ -1064,6 +1102,61 @@ func TestOversizedToken_ResumesParsingAfterDelimiterInSameWrite(t *testing.T) {
 	}
 	if got := reconstruct(calls()); got != oversize+"abc 1.2.3.4" {
 		t.Fatalf("reconstructed input mismatch: got %q", got)
+	}
+}
+
+// TestOversizedToken_NoSplitCandidate_WholeRunNonIPAndResumesParsing covers
+// emitOverflowRun's non-split path: the run passes the O(1) split gate
+// (digit-initial, at least three dots, at least one colon) but the deferred
+// split finds no candidate because every colon sits deeper than
+// maxIPv4Len+1. The whole run is emitted as one non-IP segment, the chunk
+// end puts the Streamer into overflow mode, and parsing resumes at the next
+// delimiter.
+func TestOversizedToken_NoSplitCandidate_WholeRunNonIPAndResumesParsing(t *testing.T) {
+	s, calls := newStreamer()
+	// Three 28-byte groups: the first colon of each group sits at depth 27,
+	// beyond the maxIPv4Len+1 (16) scan window, so no split candidate
+	// exists in either buffer.
+	oversize := strings.Repeat("999.999.999.999.999.999.999:", 3)
+
+	writeChunks(t, s, oversize, "abc 1.2.3.4")
+
+	got := calls()
+	if len(got) == 0 || got[0].raw != oversize || got[0].addr.IsValid() {
+		t.Fatalf("oversized run not emitted whole as non-IP; calls: %+v", got)
+	}
+	if !findAddr(got, mustAddr("1.2.3.4")) {
+		t.Fatalf("address after overflow delimiter not parsed; calls: %+v", got)
+	}
+	if want := oversize + "abc 1.2.3.4"; reconstruct(got) != want {
+		t.Fatalf("reconstructed input mismatch: got %q, want %q", reconstruct(got), want)
+	}
+}
+
+// TestOversizedToken_NoSplitCandidate_CarrierEmittedFirst covers the same
+// non-split path with a non-empty carrier across a Write boundary: the
+// carrier bytes must be emitted before the scanned bytes to preserve
+// handler order.
+func TestOversizedToken_NoSplitCandidate_CarrierEmittedFirst(t *testing.T) {
+	s, calls := newStreamer()
+	// 41 carrier bytes with no colon, then a 28-byte tail whose colon sits
+	// at depth 27: carrier+scanned exceed maxTokenLen, the split gate
+	// passes, but no split candidate exists.
+	carrier := "1.2.3.4.5.6.7.8.9.10.11.12.13.14.15.16.17"
+	tail := "999.999.999.999.999.999.999:"
+
+	writeChunks(t, s, carrier, tail, " 1.2.3.5")
+
+	got := calls()
+	if len(got) < 2 || got[0].raw != carrier || got[0].addr.IsValid() ||
+		got[1].raw != tail || got[1].addr.IsValid() {
+		t.Fatalf("carrier and scanned bytes not emitted first as non-IP, in order; calls: %+v", got)
+	}
+	if !findAddr(got, mustAddr("1.2.3.5")) {
+		t.Fatalf("address after overflow delimiter not parsed; calls: %+v", got)
+	}
+	if want := carrier + tail + " 1.2.3.5"; reconstruct(got) != want {
+		t.Fatalf("reconstructed input mismatch: got %q, want %q", reconstruct(got), want)
 	}
 }
 

@@ -5,6 +5,26 @@ import (
 	"testing"
 )
 
+// inIPv4Domain reports whether data lies inside parseIPv4Fast's contract
+// domain: ASCII digits and dots only. The scanner calls the parser only on
+// such tokens (the IPv4 branch admits digits+dots; split prefixes and dotted
+// tails are digits+dots), so inputs outside the domain are skipped rather
+// than compared against netip, which has a wider grammar.
+func inIPv4Domain(data []byte) bool {
+	for _, c := range data {
+		if c != '.' && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// FuzzParseIPv4Fast differentials parseIPv4Fast against netip.ParseAddr over
+// the digit-and-dot domain: accept/reject and address value must agree. The
+// domain was pre-validated on 2026-12-23 (exhaustive over {.,0,1,2} to length
+// 11 plus 400k random samples over [0-9a-fA-F.], zero divergences), so the
+// oracle lands green; any divergence found is a real parser bug, fixed within
+// the change with a regression test and a committed corpus entry.
 func FuzzParseIPv4Fast(f *testing.F) {
 	f.Add([]byte("192.168.1.1"))
 	f.Add([]byte("0.0.0.0"))
@@ -14,9 +34,29 @@ func FuzzParseIPv4Fast(f *testing.F) {
 	f.Add([]byte("not.an.ip"))
 	f.Add([]byte("256.256.256.256"))
 	f.Add([]byte("1.2.3.4.5"))
-	f.Fuzz(func(_ *testing.T, data []byte) {
-		addr, _ := parseIPv4Fast(data)
-		_ = addr
+	// Contract-domain edge forms: leading zeros, empty octets, four-digit
+	// octets, boundary lengths, and overflow.
+	f.Add([]byte("01.2.3.4"))
+	f.Add([]byte("1.02.3.4"))
+	f.Add([]byte("1.2.3.04"))
+	f.Add([]byte(".1.2.3"))
+	f.Add([]byte("1.2.3."))
+	f.Add([]byte("1111.2.3.4"))
+	f.Add([]byte("255.255.255.2555"))
+	f.Add([]byte("256.1.1.1"))
+	f.Add([]byte("999.1.1.1"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if !inIPv4Domain(data) {
+			return
+		}
+		gotAddr, gotOK := parseIPv4Fast(data)
+		wantAddr, wantErr := netip.ParseAddr(string(data))
+		if gotOK != (wantErr == nil) {
+			t.Fatalf("acceptance mismatch for %q: parser ok=%v, netip err=%v", data, gotOK, wantErr)
+		}
+		if gotOK && gotAddr != wantAddr {
+			t.Fatalf("addr mismatch for %q: parser=%v, netip=%v", data, gotAddr, wantAddr)
+		}
 	})
 }
 

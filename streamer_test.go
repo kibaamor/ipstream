@@ -974,6 +974,62 @@ func TestOversizedToken_ContinuationUntilDelimiterStaysFalse(t *testing.T) {
 	}
 }
 
+func TestIPv4PortSplit_OversizedRemainder_StaysChunkInvariant(t *testing.T) {
+	input := "1.2.3.4:" + strings.Repeat("0", 54) + "00::"
+	wantAddrs := []netip.Addr{mustAddr("1.2.3.4")}
+
+	for _, split := range []int{len(input), 60, 61, 62, 63, 64} {
+		t.Run(fmt.Sprintf("split_at_%d", split), func(t *testing.T) {
+			s, calls := newStreamer()
+			if split >= len(input) {
+				writeAll(t, s, input)
+			} else {
+				writeChunks(t, s, input[:split], input[split:])
+			}
+			got := validAddrs(calls())
+			if len(got) != len(wantAddrs) {
+				t.Fatalf("addrs = %v, want %v; calls: %+v", got, wantAddrs, calls())
+			}
+			for i := range wantAddrs {
+				if got[i] != wantAddrs[i] {
+					t.Errorf("addr[%d] = %v, want %v", i, got[i], wantAddrs[i])
+				}
+			}
+			if got := reconstruct(calls()); got != input {
+				t.Errorf("reconstruct = %q, want %q", got, input)
+			}
+		})
+	}
+}
+
+func TestIPv4PortSplit_StructureCounterWraparound_StaysChunkInvariant(t *testing.T) {
+	input := "1.2.3.4:" + strings.Repeat(":", 256) + " tail"
+	wantAddrs := []netip.Addr{mustAddr("1.2.3.4")}
+
+	for _, split := range []int{len(input), 262, 263, 264} {
+		t.Run(fmt.Sprintf("split_at_%d", split), func(t *testing.T) {
+			s, calls := newStreamer()
+			if split >= len(input) {
+				writeAll(t, s, input)
+			} else {
+				writeChunks(t, s, input[:split], input[split:])
+			}
+			got := validAddrs(calls())
+			if len(got) != len(wantAddrs) {
+				t.Fatalf("addrs = %v, want %v; calls: %+v", got, wantAddrs, calls())
+			}
+			for i := range wantAddrs {
+				if got[i] != wantAddrs[i] {
+					t.Errorf("addr[%d] = %v, want %v", i, got[i], wantAddrs[i])
+				}
+			}
+			if got := reconstruct(calls()); got != input {
+				t.Errorf("reconstruct = %q, want %q", got, input)
+			}
+		})
+	}
+}
+
 func TestOversizedZonedIPv6_Eth0ContinuationUntilDelimiterStaysFalse(t *testing.T) {
 	s, calls := newStreamer()
 	oversize := "::1%" + strings.Repeat("eth0", maxTokenLen/4+1)
@@ -1218,9 +1274,9 @@ func TestIPv4Port_Guards(t *testing.T) {
 
 func TestIPv4Port_SplitAtColonAcrossWrites(t *testing.T) {
 	// A token split across Write boundaries with a non-empty carrier at the
-	// split probe exercises the carrier path of the split: the probe parses
-	// carrier+cur, and the emit reuses that parse instead of re-parsing. Every
-	// chunking must produce exactly the segments of the whole input.
+	// split exercises the carrier path: the split assembles carrier+scanned
+	// before parsing the prefix. Every chunking must produce exactly the
+	// segments of the whole input.
 	input := "prefix 192.168.1.1:54321 end"
 	whole := runChunks(input)
 	wantAddrs := formatAddrSeq(validAddrs(whole))
@@ -1231,7 +1287,7 @@ func TestIPv4Port_SplitAtColonAcrossWrites(t *testing.T) {
 
 	splits := []struct{ a, b string }{
 		{"prefix 19", "2.168.1.1:54321 end"},
-		{"prefix 192.168", ".1.1:54321 end"}, // carrier non-empty at the probe
+		{"prefix 192.168", ".1.1:54321 end"}, // carrier non-empty at the split
 		{"prefix 192.168.1.1", ":54321 end"}, // split exactly at the colon
 		{"prefix 192.168.1.1:", "54321 end"},
 		{"prefix 192.168.1.1:5432", "1 end"},
@@ -1536,13 +1592,19 @@ func FuzzStreamerWrite(f *testing.F) {
 	f.Add([]byte("no ip here"))
 	f.Add([]byte(""))
 	f.Add([]byte("192.168.1.1 ::1 10.0.0.1"))
-	f.Fuzz(func(_ *testing.T, data []byte) {
+	f.Fuzz(func(t *testing.T, data []byte) {
+		// Crash smoke plus the reconstruction invariant: the concatenated raw
+		// segments must reproduce the input exactly (Handler contract).
+		var got strings.Builder
 		s := ipstream.NewStreamer(ipstream.HandleFunc(func(raw []byte, addr netip.Addr) {
-			_ = raw
+			got.Write(raw) // copies: raw is valid only for the duration of the call
 			_ = addr
 		}))
 		s.Write(data)
 		s.Flush()
+		if got.String() != string(data) {
+			t.Fatalf("reconstruction mismatch: got %q, want %q", got.String(), data)
+		}
 	})
 }
 

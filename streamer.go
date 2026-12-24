@@ -9,6 +9,7 @@
 package ipstream
 
 import (
+	"bytes"
 	"io"
 	"net/netip"
 	"slices"
@@ -40,6 +41,16 @@ const (
 	// counters must saturate at the same value, otherwise the overflow skip stops
 	// agreeing with the main scan about where a run ends.
 	maxPctCount = 2
+
+	// maxStructCount saturates dotCount and colonCount for the same reason
+	// maxPctCount saturates pctCount: an oversized run of 256 dots or colons
+	// would wrap either uint8 counter back to 0, and the deferred IPv4:port
+	// split gates (colonCount >= 1, dotCount >= 3) would then read "no
+	// structure" and silently drop a splittable prefix. Completed tokens are
+	// at most maxTokenLen (61) bytes and can never reach this cap, so their
+	// counts stay exact; oversized runs saturate here and the gates stay
+	// correct at any run length.
+	maxStructCount = 255
 )
 
 // Handler receives each emitted segment from the Streamer.
@@ -86,12 +97,6 @@ type Streamer struct {
 	colonRun    uint8
 	maxColonRun uint8
 	overflowing bool
-	// overflowPct records the pctCount that was live when the current run
-	// exceeded maxTokenLen. It selects the skip class on the overflow path via
-	// overflowMask, and is kept separate from pctCount, which must read 0 there
-	// so the bytes following the run scan as non-zone text: otherwise "g1.2.3.4"
-	// after an oversized run would lose "1.2.3.4". Like pctCount it saturates
-	// at maxPctCount (see maxPctCount for why).
 	overflowPct uint8
 }
 
@@ -213,7 +218,7 @@ func (s *Streamer) Write(p []byte) {
 
 		if tbl[p[0]]&tokenCharMask == 0 {
 			if len(s.carrier) > 0 {
-				s.emitToken(s.carrier)
+				s.emitToken(s.carrier, s.dotCount, s.colonCount, s.maxColonRun, s.pctCount)
 				s.carrier = s.carrier[:0]
 				// emitToken ends with resetTokenState, so pctCount - and with it
 				// tokenCharMask - was stale when p[0] was classified above. Restart
@@ -240,14 +245,6 @@ func (s *Streamer) Write(p []byte) {
 		pctCount := s.pctCount
 		colonRun := s.colonRun
 		maxColonRun := s.maxColonRun
-		carrier := s.carrier
-
-		// splitAddr/haveSplitAddr carry the result of the IPv4:port split probe (see
-		// the colon case below) to the emit switch: a successful probe already
-		// parsed the token prefix, so the emit reuses that address instead of
-		// letting emitToken parse the same bytes a second time.
-		var splitAddr netip.Addr
-		haveSplitAddr := false
 
 		// --- Main IP-character scanning loop ---
 		// At this point, p[0] is either an IP character (digits, hex, dot, colon,
@@ -268,7 +265,10 @@ func (s *Streamer) Write(p []byte) {
 				// Dot character: counted as address structure.
 				// In zone context (pctCount == 1), dots are handled by the zone-char
 				// branch above instead of here, so zone dots don't inflate dotCount.
-				dotCount++
+				// Saturated: see maxStructCount.
+				if dotCount < maxStructCount {
+					dotCount++
+				}
 				colonRun = 0
 			case cType == ctPct:
 				// Percent character: the IPv6 zone delimiter. Only one % is
@@ -284,22 +284,13 @@ func (s *Streamer) Write(p []byte) {
 				// This means zone text like "eth0:1" is NOT supported; the colon in
 				// zone portion acts as a delimiter and terminates the token.
 				//
-				// IPv4:port boundary: when the bytes scanned so far form a complete
-				// IPv4 address, this colon ends the token instead of being counted.
-				// The prefix is then emitted as a valid IPv4 through the emit
-				// switch below (reusing the address the probe parsed), and the
-				// scan resumes at the colon, so ":port" (and anything after it,
-				// e.g. "1.2.3.4::1" -> "1.2.3.4" + "::1") is rescanned. No byte
-				// after the colon is inspected: the decision must depend only on
-				// bytes already scanned, otherwise results would depend on where
-				// Write boundaries fall.
-				if dotCount == 3 {
-					if addr, ok := canSplitIPv4Prefix(carrier, p[:i]); ok {
-						splitAddr, haveSplitAddr = addr, true
-						goto scanDone
-					}
+				// IPv4:port boundary: colons are counted like any other token byte
+				// here; the split decision is deferred to emitToken (token end),
+				// keeping this loop free of call sites.
+				// Saturated: see maxStructCount.
+				if colonCount < maxStructCount {
+					colonCount++
 				}
-				colonCount++
 				colonRun++
 				if colonRun > maxColonRun {
 					maxColonRun = colonRun
@@ -318,57 +309,53 @@ func (s *Streamer) Write(p []byte) {
 
 		switch {
 
-		// The split probe succeeded: the token (carrier + scanned bytes) is a
-		// valid IPv4 and the colon at p[i] ended it. Emit it directly with the
-		// address the probe parsed; emitToken would re-parse the same bytes. The
-		// probe fires on a colon inside p, so i < pLen here, and a successful
-		// probe means carrier + scanned bytes are at most maxIPv4Len long, so
-		// the overflow case below cannot coincide with this one.
-		case haveSplitAddr:
-			if len(s.carrier) > 0 {
-				s.carrier = append(s.carrier, p[:i]...)
-				s.h.Handle(s.carrier, splitAddr)
-				s.carrier = s.carrier[:0]
-			} else {
-				s.h.Handle(p[:i], splitAddr)
-			}
-			s.resetTokenState()
-
 		// Total candidate bytes (carrier + new) exceed maxTokenLen.
 		case len(s.carrier)+i > maxTokenLen:
-			// Zone state live at the moment the run exceeded maxTokenLen.
-			// Captured before resetTokenState clears pctCount, because the
-			// overflow skip needs it to end the run where the main scan would.
 			pctAtOverflow := pctCount
 
-			// Emit carrier bytes first to preserve handler order.
+			// Inline O(1) gate before the cold split check: a splittable run
+			// must contain a colon, hold at least the three dots of an IPv4
+			// prefix, and start with a digit. The vast majority of oversized
+			// runs fail the gate and take the original emit path below with
+			// no call at all; only runs that could carry a split pay for the
+			// noinline helper.
+			first := p[0]
 			if len(s.carrier) > 0 {
-				s.h.Handle(s.carrier, netip.Addr{})
-				s.carrier = s.carrier[:0]
+				first = s.carrier[0]
 			}
-			s.h.Handle(p[:i], netip.Addr{})
-			s.resetTokenState()
-			s.overflowPct = pctAtOverflow
-			if i == pLen {
-				// The entire p chunk was consumed. If no delimiter was found,
-				// subsequent bytes in the next Write belong to the same
-				// oversized run -> enter overflow mode.
-				s.overflowing = true
+			if s.colonCount >= 1 && s.dotCount >= 3 && charType[first]&ctDigit != 0 {
+				s.emitOverflowRun(p[:i], pctAtOverflow, i == pLen)
+			} else {
+				// Emit carrier bytes first to preserve handler order.
+				if len(s.carrier) > 0 {
+					s.h.Handle(s.carrier, netip.Addr{})
+					s.carrier = s.carrier[:0]
+				}
+				s.h.Handle(p[:i], netip.Addr{})
+				s.resetTokenState()
+				s.overflowPct = pctAtOverflow
+				if i == pLen {
+					// The entire p chunk was consumed. If no delimiter was found,
+					// subsequent bytes in the next Write belong to the same
+					// oversized run -> enter overflow mode.
+					s.overflowing = true
+				}
+				// If i < pLen, a delimiter was found at position i. State was
+				// reset, so the next loop iteration will process p[i:]
+				// normally (the delimiter will be handled in the non-IP
+				// batching path).
 			}
-			// If i < pLen, a delimiter was found at position i.
-			// State was reset, so the next loop iteration will process p[i:]
-			// normally (the delimiter will be handled by the non-IP batching path).
 
 		// A delimiter broke the scan loop (i < pLen means p[i] is a delimiter).
 		// The bytes in p[0:i] form a complete token.
 		case i < pLen:
 			if len(s.carrier) == 0 {
 				if i > 0 {
-					s.emitToken(p[:i])
+					s.emitToken(p[:i], s.dotCount, s.colonCount, s.maxColonRun, s.pctCount)
 				}
 			} else {
 				s.carrier = append(s.carrier, p[:i]...)
-				s.emitToken(s.carrier)
+				s.emitToken(s.carrier, s.dotCount, s.colonCount, s.maxColonRun, s.pctCount)
 				s.carrier = s.carrier[:0]
 			}
 			// p[i] is a delimiter; it will be handled in the next loop iteration
@@ -384,6 +371,114 @@ func (s *Streamer) Write(p []byte) {
 		}
 
 		p = p[i:]
+	}
+}
+
+// emitOverflowRun handles an oversized token run (carrier + scanned exceed
+// maxTokenLen): it applies the deferred IPv4:port split, emits the prefix when
+// one is found, and reports the remainder (or the whole run) as non-IP, setting
+// the overflow state when the run ends the chunk.
+//
+// The split logic is a separate noinline function so it stays out of Write's
+// code layout and register budget: Write is called per chunk and its scan and
+// batching loops must not pay for cold-path code, even though this case fires
+// at most once per segment.
+//
+//go:noinline
+func (s *Streamer) emitOverflowRun(scanned []byte, pctAtOverflow uint8, chunkEnd bool) {
+	// Zone state live at the moment the run exceeded maxTokenLen.
+	// Captured before resetTokenState clears pctCount, because the
+	// overflow skip needs it to end the run where the main scan would.
+	// Deferred IPv4:port split. An oversized run may still begin with a
+	// valid IPv4 followed by a colon, so apply the same first-colon rule
+	// here before discarding it. Cold path: the split candidates may
+	// span both buffers, so they are assembled in a fresh slice.
+	// Same O(1) necessary conditions as emitToken's split check: a
+	// colon-less, dot-poor, or non-digit-initial run cannot carry a
+	// splittable prefix. The token's first byte lives in the carrier
+	// when the run spans a Write boundary.
+	var splitAddr netip.Addr
+	var prefix, rest []byte
+	split := false
+	var first byte
+	if len(s.carrier) > 0 {
+		first = s.carrier[0]
+	} else {
+		// The case implies carrier+scanned > maxTokenLen, so an empty carrier
+		// guarantees a non-empty scanned run.
+		first = scanned[0]
+	}
+	if s.colonCount >= 1 && s.dotCount >= 3 && charType[first]&ctDigit != 0 {
+		if cArr := bytes.IndexByte(s.carrier[:min(len(s.carrier), maxIPv4Len+1)], ':'); cArr >= 0 {
+			cand := s.carrier[:cArr]
+			if len(cand) >= minIPv4Len && len(cand) <= maxIPv4Len {
+				if addr, ok := parseIPv4Fast(cand); ok {
+					recordParseIPv4Fast(true)
+					splitAddr, prefix = addr, cand
+					rest = append(append([]byte{}, s.carrier[cArr:]...), scanned...)
+					split = true
+				}
+			}
+		} else if cP := bytes.IndexByte(scanned[:min(len(scanned), maxIPv4Len+1)], ':'); cP >= 0 {
+			cand := append(append([]byte{}, s.carrier...), scanned[:cP]...)
+			if len(cand) >= minIPv4Len && len(cand) <= maxIPv4Len {
+				if addr, ok := parseIPv4Fast(cand); ok {
+					recordParseIPv4Fast(true)
+					splitAddr, prefix = addr, cand
+					rest = scanned[cP:]
+					split = true
+				}
+			}
+		}
+	}
+
+	if split {
+		s.h.Handle(prefix, splitAddr)
+		switch {
+		case len(rest) > maxTokenLen:
+			// The remainder is itself oversized: report it as non-IP and
+			// keep the overflow state.
+			s.h.Handle(rest, netip.Addr{})
+			s.carrier = s.carrier[:0]
+			s.resetTokenState()
+			s.overflowPct = pctAtOverflow
+			if chunkEnd {
+				s.overflowing = true
+			}
+		case chunkEnd:
+			// The remainder fits in a token but reaches the chunk end: carry
+			// it so the next Write continues the token. Emitting it here
+			// would split the token across Write boundaries and make
+			// results chunk-dependent.
+			s.carrier = append(s.carrier[:0], rest...)
+			s.dotCount, s.colonCount, s.maxColonRun, s.pctCount, s.colonRun = countTokenStructure(rest)
+			s.overflowing = false
+		default:
+			// A delimiter follows: the remainder is a complete token. It
+			// starts with the split colon, so it can never split again.
+			dot, colon, maxRun, pct, _ := countTokenStructure(rest)
+			s.emitToken(rest, dot, colon, maxRun, pct)
+			s.carrier = s.carrier[:0]
+		}
+	} else {
+		// Emit carrier bytes first to preserve handler order.
+		if len(s.carrier) > 0 {
+			s.h.Handle(s.carrier, netip.Addr{})
+			s.carrier = s.carrier[:0]
+		}
+		s.h.Handle(scanned, netip.Addr{})
+		s.resetTokenState()
+		s.overflowPct = pctAtOverflow
+		if chunkEnd {
+			// The entire p chunk was consumed. If no delimiter was found,
+			// subsequent bytes in the next Write belong to the same
+			// oversized run -> enter overflow mode.
+			s.overflowing = true
+		}
+		// If chunkEnd is false, a delimiter was found at the end of scanned.
+		// State was reset, so the caller's next loop iteration will process
+		// the rest normally (the delimiter will be handled in the non-IP
+		// batching path).
 	}
 }
 
@@ -405,7 +500,7 @@ func (s *Streamer) Flush() {
 		// and anything else as a non-IP segment (input ending in "192.168").
 		// Either way the emitted bytes are exactly the buffered bytes, so the
 		// reconstruction invariant survives the flush.
-		s.emitToken(s.carrier)
+		s.emitToken(s.carrier, s.dotCount, s.colonCount, s.maxColonRun, s.pctCount)
 		s.carrier = s.carrier[:0]
 	}
 }
@@ -426,34 +521,86 @@ func (w writer) Write(p []byte) (int, error) {
 }
 
 // emitToken reports raw to the Handler together with the address it parsed, or
-// with a zero Addr when raw is not a valid IP.
+// with a zero Addr when raw is not a valid IP. The token counters describe raw
+// and are passed in so the same body processes both whole tokens (the
+// scanner's counts) and split remainders (recomputed counts). Each call emits
+// one or more segments and ends by resetting token state.
 //
-// It expects the token counters on the Streamer (dotCount, colonCount, pctCount,
-// colonRun, maxColonRun) to already describe raw, so it is only called for a
-// token that Write or Flush has finished scanning. Each call emits exactly one
-// segment and ends by resetting token state, so the caller may treat raw as
-// consumed.
-func (s *Streamer) emitToken(raw []byte) {
+// IPv4:port boundary: a colon following a complete IPv4 address starts a port
+// suffix ("1.2.3.4:80" reports "1.2.3.4"). A splittable token must contain a
+// colon, its prefix must hold the three dots of a valid IPv4, and - because a
+// valid IPv4 starts with a digit - the token's first byte must be a digit. All
+// three are O(1) necessary conditions, so tokens failing any of them skip the
+// split scan entirely. The first colon is the only possible split point: once
+// a colon is inside the prefix, the prefix contains ':' and parseIPv4Fast
+// rejects it. On a successful split the prefix is emitted and the remainder -
+// which starts with the split colon, so its first byte is ':' and the digit
+// gate rejects it - is re-processed once with recomputed counters. One split
+// level keeps total work linear.
+func (s *Streamer) emitToken(raw []byte, dotCount, colonCount, maxColonRun, pctCount uint8) {
+	if colonCount >= 1 && dotCount >= 3 && charType[raw[0]]&ctDigit != 0 {
+		// Bound the colon search at maxIPv4Len+1: a valid IPv4 prefix is at
+		// most maxIPv4Len bytes, so a colon beyond that cannot start a split.
+		if c := bytes.IndexByte(raw[:min(len(raw), maxIPv4Len+1)], ':'); c >= 0 {
+			prefix := raw[:c]
+			if len(prefix) >= minIPv4Len && len(prefix) <= maxIPv4Len {
+				addr, ok := parseIPv4Fast(prefix)
+				recordParseIPv4Fast(ok)
+				if ok {
+					s.h.Handle(prefix, addr)
+					rest := raw[c:]
+					dot, colon, maxRun, pct, _ := countTokenStructure(rest)
+					s.emitToken(rest, dot, colon, maxRun, pct)
+					return
+				}
+			}
+		}
+	}
 	var ok bool
 	var addr netip.Addr
-	rawLen := len(raw)
-	tbl := &charType
 
-	switch {
-	case s.colonCount == 0:
+	if colonCount == 0 {
 		// IPv4 requires:
 		//   - exactly 3 dots (dotCount)
 		//   - no '%' character (pctCount == 0)
 		//   - length between minIPv4Len (7) and maxIPv4Len (15)
 		//   - first and last bytes must be digits
-		if s.pctCount == 0 && s.dotCount == 3 &&
+		tbl := &charType
+		rawLen := len(raw)
+		if pctCount == 0 && dotCount == 3 &&
 			rawLen >= minIPv4Len && rawLen <= maxIPv4Len &&
 			(tbl[raw[0]]&ctDigit) != 0 && (tbl[raw[rawLen-1]]&ctDigit) != 0 {
 			addr, ok = parseIPv4Fast(raw)
 			recordParseIPv4Fast(ok)
 		}
+	} else if pctIdx, admitted := admitIPv6Token(raw, dotCount, colonCount, pctCount, maxColonRun); admitted {
+		addr, ok = parseIPv6Fast(raw, pctIdx)
+		recordParseIPv6Fast(ok)
+	}
 
-	case s.pctCount == 0:
+	s.h.Handle(raw, addr)
+	s.resetTokenState()
+}
+
+// admitIPv6Token reports whether the scanner admits raw to parseIPv6Fast and,
+// for zoned tokens, the index of the '%' zone separator within raw. It is the
+// single source of the IPv6 admission conditions shared by emitToken and the
+// differential oracle's replica (admittedForParser in
+// ipv6_parse_internal_test.go), so a change here cannot silently diverge from
+// what FuzzParseIPv6Fast verifies.
+//
+// The structure counters are passed in by the caller: emitToken passes the
+// scan loop's counts; the test replica passes its countStructure mirror's
+// counts (countStructure's comment explains why production
+// countTokenStructure cannot substitute there).
+func admitIPv6Token(raw []byte, dotCount, colonCount, pctCount, maxColonRun uint8) (pctIdx int, admitted bool) {
+	tbl := &charType
+	rawLen := len(raw)
+
+	switch {
+	case colonCount == 0:
+		return -1, false // IPv4 branch: parseIPv6Fast is not involved.
+	case pctCount == 0:
 		// IPv6 (no zone) requires:
 		//   - 2-8 colons (the full range of possible IPv6 colon counts: an
 		//     uncompressed address has 7, and 7 explicit groups plus one "::"
@@ -466,24 +613,24 @@ func (s *Streamer) emitToken(raw []byte) {
 		//   - last byte must be hex-digit or colon (not dot or %)
 		//   - without dots, all-single-colon tokens (maxColonRun==1) with !=7 colons
 		//     are never valid IPv6 (e.g. time-format "00:00:00")
-		if s.colonCount >= 2 && s.colonCount <= 8 && s.maxColonRun <= 2 &&
-			(s.dotCount == 0 || s.dotCount == 3) &&
+		if colonCount >= 2 && colonCount <= 8 && maxColonRun <= 2 &&
+			(dotCount == 0 || dotCount == 3) &&
 			rawLen >= minIPv6Len && rawLen <= maxIPv6Len &&
 			(tbl[raw[0]]&ctHexOrColon) != 0 && (tbl[raw[rawLen-1]]&ctHexOrColon) != 0 &&
-			(s.dotCount != 0 || s.maxColonRun != 1 || s.colonCount == 7) {
+			(dotCount != 0 || maxColonRun != 1 || colonCount == 7) {
 			// Conservative pre-filter for the IPv4-mapped shape: with exactly
 			// three dots, netip accepts them only inside the trailing dotted
 			// quad (the bytes after the last colon). If that tail is not a
 			// valid IPv4, the token cannot parse, so skip the call. The filter
 			// is conservative by construction: it only skips tokens that could
 			// not parse, never the reverse.
-			if s.dotCount != 3 || dottedTailValid(raw) {
-				addr, ok = parseIPv6Fast(raw, -1)
-				recordParseIPv6Fast(ok)
+			if dotCount != 3 || dottedTailValid(raw) {
+				return -1, true
 			}
+			return -1, false
 		}
-
-	case s.pctCount == 1:
+		return -1, false
+	case pctCount == 1:
 		// IPv6 with zone requires the same structural checks as plain IPv6:
 		//   - 2-8 colons, maxColonRun <= 2
 		//   - 0 or 3 dots
@@ -493,11 +640,11 @@ func (s *Streamer) emitToken(raw []byte) {
 		//     other zone char like _, -, ~)
 		//   - without dots, all-single-colon tokens (maxColonRun==1) with !=7 colons
 		//     are never valid IPv6 (e.g. time-format "00:00:00")
-		if s.colonCount >= 2 && s.colonCount <= 8 && s.maxColonRun <= 2 &&
-			(s.dotCount == 0 || s.dotCount == 3) &&
+		if colonCount >= 2 && colonCount <= 8 && maxColonRun <= 2 &&
+			(dotCount == 0 || dotCount == 3) &&
 			rawLen >= minIPv6WithZoneLen && rawLen <= maxIPv6WithZoneLen &&
 			(tbl[raw[0]]&ctHexOrColon) != 0 && (tbl[raw[rawLen-1]]&ctIPv6ZoneChar) != 0 &&
-			(s.dotCount != 0 || s.maxColonRun != 1 || s.colonCount == 7) {
+			(dotCount != 0 || maxColonRun != 1 || colonCount == 7) {
 
 			// Locate the '%' separator: backward from rawLen-2, because the
 			// zone needs at least one byte after '%', down to minIPv6Len,
@@ -516,14 +663,15 @@ func (s *Streamer) emitToken(raw []byte) {
 				pctIdx >= rawLen-maxIPv6ZoneLen-1 &&
 				(tbl[raw[pctIdx-1]]&ctHexOrColon) != 0 &&
 				(tbl[raw[pctIdx+1]]&ctIPv6ZoneChar) != 0 {
-				addr, ok = parseIPv6Fast(raw, pctIdx)
-				recordParseIPv6Fast(ok)
+				return pctIdx, true
 			}
+			return -1, false
 		}
+		return -1, false
 	}
-
-	s.h.Handle(raw, addr)
-	s.resetTokenState()
+	// pctCount >= 2: a second '%' poisons the token (see maxPctCount): no
+	// admission branch applies, so the token is never admitted.
+	return -1, false
 }
 
 // parseIPv6Fast parses a token that the scanner's structural pre-filter has
@@ -859,30 +1007,39 @@ func parseIPv4Fast(raw []byte) (netip.Addr, bool) {
 	return netip.AddrFrom4(ip), true
 }
 
-// canSplitIPv4Prefix reports whether carrier+scanned is a valid IPv4 address,
-// i.e. a colon following it starts a port suffix rather than continuing an
-// address. scanned is the part of the token scanned in the current Write; carrier
-// holds the token prefix when the token spans a Write boundary. On success it
-// also returns the parsed address, so the emit path can report the token
-// without parsing the same bytes a second time. The noinline directive keeps
-// this rare probe out of the scan loop's inlining budget so the loop's code
-// layout and register allocation stay unchanged.
-//
-//go:noinline
-func canSplitIPv4Prefix(carrier, scanned []byte) (netip.Addr, bool) {
-	n := len(carrier) + len(scanned)
-	if n < minIPv4Len || n > maxIPv4Len {
-		return netip.Addr{}, false
+// countTokenStructure recomputes the scanner's token counters for b, which must
+// hold a finished token with no delimiters (a split remainder). The case order
+// mirrors the main scan loop exactly, including the zone-context rules: dots
+// inside a zone do not count toward dotCount, and colons are counted only
+// outside a zone. It also returns the trailing colon run, so a carried
+// remainder can resume the scan's run tracking at the next Write.
+func countTokenStructure(b []byte) (dotCount, colonCount, maxColonRun, pctCount, colonRun uint8) {
+	for _, c := range b {
+		cType := charType[c]
+		switch {
+		case cType&(ctDigit|ctHexAlpha) != 0:
+			colonRun = 0
+		case pctCount == 1 && cType&(ctNonHexAlpha|ctDot|ctOtherIPv6ZoneChar) != 0:
+			colonRun = 0
+		case cType == ctDot:
+			dotCount++
+			colonRun = 0
+		case cType == ctPct:
+			if pctCount < maxPctCount {
+				pctCount++
+			}
+			colonRun = 0
+		case pctCount == 0 && cType == ctColon:
+			colonCount++
+			colonRun++
+			if colonRun > maxColonRun {
+				maxColonRun = colonRun
+			}
+		default:
+			// A delimiter cannot occur inside a finished token; stop
+			// defensively rather than miscount.
+			return dotCount, colonCount, maxColonRun, pctCount, colonRun
+		}
 	}
-	if len(carrier) == 0 {
-		addr, ok := parseIPv4Fast(scanned)
-		recordParseIPv4Fast(ok)
-		return addr, ok
-	}
-	var buf [maxIPv4Len]byte
-	copy(buf[:len(carrier)], carrier)
-	copy(buf[len(carrier):], scanned)
-	addr, ok := parseIPv4Fast(buf[:n])
-	recordParseIPv4Fast(ok)
-	return addr, ok
+	return dotCount, colonCount, maxColonRun, pctCount, colonRun
 }

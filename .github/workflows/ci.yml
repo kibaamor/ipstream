@@ -34,6 +34,9 @@ jobs:
     - name: Test
       run: make test-ci
 
+    - name: Fuzz (quick targets)
+      run: FUZZ_TIME=15s make fuzz
+
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v5
       with:

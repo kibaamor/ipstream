@@ -541,17 +541,48 @@ func TestReconstructInvariantRandomChunking(t *testing.T) {
 	}
 }
 
+// deliveryResult captures one chunked delivery: the valid addresses reported
+// and the concatenated raw segments (for the reconstruction check).
+type deliveryResult struct {
+	addrs []netip.Addr
+	raws  strings.Builder
+}
+
+// runDelivery streams chunks through a fresh Streamer and flushes, capturing
+// the reported valid addresses and a copy of every raw segment.
+func runDelivery(chunks ...string) deliveryResult {
+	var res deliveryResult
+	s := ipstream.NewStreamer(ipstream.HandleFunc(func(raw []byte, addr netip.Addr) {
+		res.raws.Write(raw) // copies: raw is valid only for the duration of the call
+		if addr.IsValid() {
+			res.addrs = append(res.addrs, addr)
+		}
+	}))
+	for _, c := range chunks {
+		s.Write([]byte(c))
+	}
+	s.Flush()
+	return res
+}
+
 // fuzzChunkInvariant compares whole-input detection against every 2-way split
-// of the same bytes, using valid addresses only as the oracle.
+// of the same bytes, with two oracles: the valid-address sequence (detection)
+// and the reconstruction invariant (concatenated raw segments equal the
+// input). Segment boundaries themselves are not compared across chunkings:
+// overflow-regime segmentation of non-IP bytes is legitimately chunk-dependent.
 func fuzzChunkInvariant(t *testing.T, input []byte) {
 	t.Helper()
-	want := validAddrSeq(string(input))
+	want := runDelivery(string(input))
 
 	for split := 0; split <= len(input); split++ {
-		got := validAddrSeq(string(input[:split]), string(input[split:]))
-		if formatAddrSeq(got) != formatAddrSeq(want) {
+		got := runDelivery(string(input[:split]), string(input[split:]))
+		if formatAddrSeq(got.addrs) != formatAddrSeq(want.addrs) {
 			t.Fatalf("split at %d of %q: addresses %s, want %s (whole input)",
-				split, input, formatAddrSeq(got), formatAddrSeq(want))
+				split, input, formatAddrSeq(got.addrs), formatAddrSeq(want.addrs))
+		}
+		if gotRaw := got.raws.String(); gotRaw != string(input) {
+			t.Fatalf("split at %d of %q: reconstruction %q, want %q",
+				split, input, gotRaw, input)
 		}
 	}
 }

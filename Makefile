@@ -11,7 +11,7 @@ PARSE_STATS_BENCH ?= ^BenchmarkWrite_
 FUZZ_TIME ?= 10s
 # Quick-regression fuzz targets, fuzzed one per go test invocation
 # (-fuzz matches exactly one target). Add new quick targets here.
-FUZZ_TARGETS ?= FuzzParseIPv4Fast FuzzChunkInvariantIPs FuzzStreamerWrite
+FUZZ_TARGETS ?= FuzzParseIPv4Fast FuzzChunkInvariantIPs FuzzStreamerWrite FuzzStreamerDifferential
 BCE_FILTER ?= ^\./streamer.*\.go:
 COVERAGE_OUT_DIR ?= .coverage
 COVERAGE_PROFILE ?= $(COVERAGE_OUT_DIR)/coverage.out
@@ -43,9 +43,14 @@ help:
 	@echo "  test                 Run tests (default build)"
 	@echo "  test-ci              Run the CI test gate: race + ipstreamstats tag + coverage"
 	@echo "  check                Run vet, lint, build, test, and fuzz in sequence"
-	@echo "  fuzz                 Fuzz each FUZZ_TARGETS target (FUZZ_TIME each)"
+	@echo "  fuzz                 Fuzz quick targets (FUZZ_TIME each). Oracle classes:"
+	@echo "                         FuzzParseIPv4Fast/IPv6Fast: netip differential;"
+	@echo "                         FuzzChunkInvariantIPs: chunk-invariance + reconstruction;"
+	@echo "                         FuzzStreamerWrite: crash + reconstruction smoke;"
+	@echo "                         FuzzStreamerDifferential: segment-level netip differential."
 	@echo "  fuzz-all             fuzz, then fuzz-ipv6 (the long-campaign target)"
 	@echo "  fuzz-ipv6            Differential-fuzz parseIPv6Fast against netip.ParseAddr"
+	@echo "                         (release gate: long FUZZ_TIME per the target's protocol)"
 	@echo "  bench                Run all benchmarks (BENCH_TIME each)"
 	@echo "  bench-parse-stats    Run parse-stats benchmarks (ipstreamstats tag)"
 	@echo "  coverage             Coverage reports under .coverage/ (ipstreamstats tag)"

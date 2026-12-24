@@ -80,8 +80,23 @@ func TestParseIPv6Fast_SeedForms(t *testing.T) {
 // the scanner would keep intact (no delimiter-induced splits). The counter
 // names match the production Streamer fields verbatim so the conditions in
 // admittedForParser can be read line-for-line against emitToken.
-func countStructure(raw []byte) (dotCount, colonCount, pctCount, maxColonRun int) {
-	colonRun := 0
+//
+// This mirror cannot be replaced by production countTokenStructure: that
+// function stops defensively at its first unclassified byte, which includes a
+// ':' inside a zone (pctCount >= 1), freezing the counters. The replica would
+// then admit tokens the scanner splits — counterexample found by this
+// differential on 2026-12-23: "::1:2:3:4%:5:%6:7" (frozen pctCount=1 admits;
+// full counters saturate pctCount=2 and reject, matching production).
+// Mirror drift is guarded end-to-end by FuzzStreamerDifferential: drift that
+// changes scanner output fails its forward/reverse netip checks; drift that
+// changes nothing observable is harmless.
+//
+// Their uint8 types and saturations mirror the scan loop's fields exactly:
+// when admitIPv6Token's uint8 signature was introduced, it surfaced that
+// this mirror had not followed the scan loop's maxStructCount saturation —
+// now aligned.
+func countStructure(raw []byte) (dotCount, colonCount, pctCount, maxColonRun uint8) {
+	colonRun := uint8(0)
 	for _, c := range raw {
 		cType := charType[c]
 		switch {
@@ -90,7 +105,10 @@ func countStructure(raw []byte) (dotCount, colonCount, pctCount, maxColonRun int
 		case pctCount == 1 && cType&(ctNonHexAlpha|ctDot|ctOtherIPv6ZoneChar) != 0:
 			colonRun = 0
 		case cType == ctDot:
-			dotCount++
+			// Saturated, mirroring the scan loop (maxStructCount).
+			if dotCount < maxStructCount {
+				dotCount++
+			}
 			colonRun = 0
 		case cType == ctPct:
 			if pctCount < maxPctCount {
@@ -98,7 +116,10 @@ func countStructure(raw []byte) (dotCount, colonCount, pctCount, maxColonRun int
 			}
 			colonRun = 0
 		case pctCount == 0 && cType == ctColon:
-			colonCount++
+			// Saturated, mirroring the scan loop (maxStructCount).
+			if colonCount < maxStructCount {
+				colonCount++
+			}
 			colonRun++
 			if colonRun > maxColonRun {
 				maxColonRun = colonRun
@@ -108,56 +129,18 @@ func countStructure(raw []byte) (dotCount, colonCount, pctCount, maxColonRun int
 	return dotCount, colonCount, pctCount, maxColonRun
 }
 
-// admittedForParser replicates emitToken's admission conditions: it reports
-// whether the scanner would hand this token to parseIPv6Fast, and with which
-// pctIdx. It mirrors the production conditions exactly; the end-to-end
-// differential property test is the backstop against replication drift.
+// admittedForParser reports whether the scanner would hand this token to
+// parseIPv6Fast, and with which pctIdx. The admission conditions come from
+// production admitIPv6Token (single source — see its comment); the structure
+// counters come from the countStructure mirror (its comment explains why
+// production countTokenStructure cannot substitute).
 func admittedForParser(raw []byte) (bool, int) {
 	if len(raw) == 0 {
 		return false, -1
 	}
 	dotCount, colonCount, pctCount, maxColonRun := countStructure(raw)
-	rawLen := len(raw)
-	tbl := &charType
-
-	switch {
-	case colonCount == 0:
-		return false, -1 // IPv4 branch: parseIPv6Fast is not involved.
-	case pctCount == 0:
-		ok := colonCount >= 2 && colonCount <= 8 && maxColonRun <= 2 &&
-			(dotCount == 0 || dotCount == 3) &&
-			rawLen >= minIPv6Len && rawLen <= maxIPv6Len &&
-			(tbl[raw[0]]&ctHexOrColon) != 0 && (tbl[raw[rawLen-1]]&ctHexOrColon) != 0 &&
-			(dotCount != 0 || maxColonRun != 1 || colonCount == 7)
-		if !ok {
-			return false, -1
-		}
-		if dotCount == 3 && !dottedTailValid(raw) {
-			return false, -1
-		}
-		return true, -1
-	case pctCount == 1:
-		pctIdx := rawLen - 2
-		for pctIdx >= minIPv6Len && raw[pctIdx] != '%' {
-			pctIdx--
-		}
-		ok := colonCount >= 2 && colonCount <= 8 && maxColonRun <= 2 &&
-			(dotCount == 0 || dotCount == 3) &&
-			rawLen >= minIPv6WithZoneLen && rawLen <= maxIPv6WithZoneLen &&
-			(tbl[raw[0]]&ctHexOrColon) != 0 && (tbl[raw[rawLen-1]]&ctIPv6ZoneChar) != 0 &&
-			(dotCount != 0 || maxColonRun != 1 || colonCount == 7)
-		if !ok {
-			return false, -1
-		}
-		if pctIdx < minIPv6Len ||
-			pctIdx < rawLen-maxIPv6ZoneLen-1 ||
-			(tbl[raw[pctIdx-1]]&ctHexOrColon) == 0 ||
-			(tbl[raw[pctIdx+1]]&ctIPv6ZoneChar) == 0 {
-			return false, -1
-		}
-		return true, pctIdx
-	}
-	return false, -1
+	pctIdx, admitted := admitIPv6Token(raw, dotCount, colonCount, pctCount, maxColonRun)
+	return admitted, pctIdx
 }
 
 // diffOne compares parseIPv6Fast against netip.ParseAddr for a token the
